@@ -362,3 +362,212 @@ where
         [edge[0], edge[2], edge[4], edge[5]],
     ]
 }
+
+/// Tetrahedra of the part of a tetrahedron that is inside an isosurface,
+/// following the stencils of the isosurface stuffing
+/// (Labelle & Shewchuk, "Isosurface Stuffing: Fast Tetrahedral Meshes with Good Dihedral Angles", 2007).
+///
+/// * `flag` - the side of each vertex: `0` on the surface, `1` outside, `2` inside
+/// * `node` - the indices of the 4 vertices followed by the indices of the cut points on the
+///   6 edges in the order of [`EDGE2NODE`] (i.e., `node[4 + i_edge]`). A cut point is
+///   referenced only for an edge whose one end is inside (`2`) and the other is outside (`1`).
+///   The vertex indices must be global (shared by the adjacent tetrahedra) because the
+///   prisms are split by comparing them, so that the split is consistent across the faces.
+///
+/// Returns the tetrahedra and their number (at most 3). The tetrahedra have the same orientation
+/// as the input tetrahedron.
+pub fn isosurface_stuffing_clip<INDEX>(
+    flag: &[u8; 4],
+    node: &[INDEX; 10],
+) -> ([[INDEX; 4]; 3], usize)
+where
+    INDEX: Copy + PartialOrd,
+{
+    let n = node;
+    let mut tet = [[n[0]; 4]; 3];
+    if !flag.contains(&2) {
+        return (tet, 0);
+    }
+    let iflg =
+        flag[0] as usize + flag[1] as usize * 3 + flag[2] as usize * 9 + flag[3] as usize * 27;
+    let one = |t: [usize; 4]| -> ([[INDEX; 4]; 3], usize) {
+        let mut tet = [[n[0]; 4]; 3];
+        tet[0] = t.map(|i| n[i]);
+        (tet, 1)
+    };
+    match iflg {
+        // all the vertices are inside or on the surface
+        80 | 2 | 6 | 18 | 54 | 26 | 62 | 74 | 78 | 8 | 20 | 56 | 24 | 60 | 72 => one([0, 1, 2, 3]),
+        // one inside, three outside
+        41 => one([0, 4, 5, 6]),
+        43 => one([1, 7, 4, 8]),
+        49 => one([2, 5, 7, 9]),
+        67 => one([3, 6, 9, 8]),
+        // one inside, one outside, two on the surface
+        5 => one([0, 4, 2, 3]),
+        11 => one([0, 1, 5, 3]),
+        29 => one([0, 1, 2, 6]),
+        7 => one([4, 1, 2, 3]),
+        15 => one([0, 1, 7, 3]),
+        33 => one([0, 1, 2, 8]),
+        19 => one([5, 1, 2, 3]),
+        21 => one([0, 7, 2, 3]),
+        45 => one([0, 1, 2, 9]),
+        55 => one([6, 1, 2, 3]),
+        57 => one([0, 8, 2, 3]),
+        63 => one([0, 1, 9, 3]),
+        // one inside, two outside, one on the surface
+        14 => one([0, 4, 5, 3]),
+        32 => one([0, 4, 2, 6]),
+        38 => one([0, 1, 5, 6]),
+        16 => one([1, 7, 4, 3]),
+        34 => one([1, 2, 4, 8]),
+        42 => one([1, 7, 0, 8]),
+        22 => one([2, 5, 7, 3]),
+        46 => one([1, 2, 5, 9]),
+        48 => one([0, 7, 2, 9]),
+        58 => one([6, 8, 2, 3]),
+        64 => one([1, 9, 6, 3]),
+        66 => one([0, 8, 9, 3]),
+        // three inside, one outside: a prism split into three
+        79 | 77 | 71 | 53 => {
+            // k1,k2,k3: inside vertices, k4,k5,k6: cut points on the edges toward k1,k2,k3
+            let [k1, k2, k3, k4, k5, k6] = match iflg {
+                79 => [1, 2, 3, 4, 5, 6],
+                77 => [0, 3, 2, 4, 8, 7],
+                71 => [0, 1, 3, 5, 7, 9],
+                _ => [0, 2, 1, 6, 9, 8],
+            };
+            let t: [[usize; 4]; 3] = if n[k1] > n[k2] && n[k1] > n[k3] {
+                if n[k2] > n[k3] {
+                    [[k1, k5, k4, k6], [k1, k2, k6, k3], [k1, k2, k5, k6]]
+                } else {
+                    [[k1, k5, k4, k6], [k1, k2, k5, k3], [k1, k5, k6, k3]]
+                }
+            } else if n[k2] > n[k1] && n[k2] > n[k3] {
+                if n[k1] > n[k3] {
+                    [[k2, k6, k5, k4], [k1, k2, k6, k3], [k1, k6, k2, k4]]
+                } else {
+                    [[k2, k6, k5, k4], [k1, k2, k4, k3], [k4, k2, k6, k3]]
+                }
+            } else if n[k1] > n[k2] {
+                [[k3, k5, k4, k6], [k1, k3, k2, k5], [k1, k3, k5, k4]]
+            } else {
+                [[k3, k5, k4, k6], [k1, k3, k2, k4], [k2, k3, k5, k4]]
+            };
+            for i in 0..3 {
+                tet[i] = t[i].map(|j| n[j]);
+            }
+            (tet, 3)
+        }
+        // two inside, two outside: a prism split into three
+        44 | 50 | 68 | 52 | 70 | 76 => {
+            let [k1, k2, k3, k4, k5, k6] = match iflg {
+                44 => [0, 1, 5, 6, 7, 8],
+                50 => [0, 2, 6, 4, 9, 7],
+                68 => [0, 3, 4, 5, 8, 9],
+                52 => [1, 2, 4, 8, 5, 9],
+                70 => [1, 3, 7, 4, 9, 6],
+                _ => [2, 3, 5, 7, 6, 8],
+            };
+            let t: [[usize; 4]; 3] = if n[k1] > n[k2] {
+                [[k1, k2, k5, k6], [k1, k6, k3, k4], [k1, k3, k6, k5]]
+            } else {
+                [[k1, k2, k3, k4], [k2, k6, k3, k4], [k2, k3, k6, k5]]
+            };
+            for i in 0..3 {
+                tet[i] = t[i].map(|j| n[j]);
+            }
+            (tet, 3)
+        }
+        // two inside, one outside, one on the surface: a pyramid split into two
+        75 | 69 | 51 | 73 | 65 | 47 | 61 | 59 | 35 | 25 | 23 | 17 => {
+            // k1: on the surface, k2,k3: inside, k4,k5: cut points on the edges toward k2,k3
+            let [k1, k2, k3, k4, k5] = match iflg {
+                75 => [0, 3, 2, 8, 7],
+                69 => [0, 1, 3, 7, 9],
+                51 => [0, 2, 1, 9, 8],
+                73 => [1, 2, 3, 5, 6],
+                65 => [1, 3, 0, 9, 5],
+                47 => [1, 0, 2, 6, 9],
+                61 => [2, 3, 1, 6, 4],
+                59 => [2, 0, 3, 4, 8],
+                35 => [2, 1, 0, 8, 6],
+                25 => [3, 1, 2, 4, 5],
+                23 => [3, 2, 0, 7, 4],
+                _ => [3, 0, 1, 5, 7],
+            };
+            let t: [[usize; 4]; 2] = if n[k2] > n[k3] {
+                [[k1, k3, k2, k5], [k1, k5, k2, k4]]
+            } else {
+                [[k1, k3, k2, k4], [k1, k3, k4, k5]]
+            };
+            for i in 0..2 {
+                tet[i] = t[i].map(|j| n[j]);
+            }
+            (tet, 2)
+        }
+        _ => unreachable!("flag pattern {flag:?} not handled"),
+    }
+}
+
+#[test]
+fn test_isosurface_stuffing_clip() {
+    use rand::RngExt;
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0u64);
+    for iflg in 0..81usize {
+        let flag: [u8; 4] = std::array::from_fn(|i| ((iflg / 3usize.pow(i as u32)) % 3) as u8);
+        if flag == [0; 4] {
+            continue; // degenerated: all the vertices on the surface
+        }
+        let flag_flip = flag.map(|f| [0, 2, 1][f as usize]);
+        for _itr in 0..100 {
+            let mut p: [[f64; 3]; 4] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-1f64..1f64)));
+            let vol = volume(&p[0], &p[1], &p[2], &p[3]);
+            if vol.abs() < 1.0e-3 {
+                continue;
+            }
+            if vol < 0. {
+                p.swap(0, 1);
+            }
+            let vol = vol.abs();
+            let sdf: [f64; 4] = std::array::from_fn(|i| match flag[i] {
+                0 => 0.,
+                1 => -rng.random_range(0.1f64..1f64),
+                _ => rng.random_range(0.1f64..1f64),
+            });
+            let mut xyz = [[0f64; 3]; 10];
+            xyz[..4].copy_from_slice(&p);
+            for (i_edge, &[i0, i1]) in EDGE2NODE.iter().enumerate() {
+                let r0 = sdf[i1] / (sdf[i1] - sdf[i0]);
+                xyz[4 + i_edge] = std::array::from_fn(|k| p[i0][k] * r0 + p[i1][k] * (1. - r0));
+            }
+            // random global index of the vertices to test all the split patterns
+            let mut node: [usize; 10] = std::array::from_fn(|i| i);
+            for i in (1..4).rev() {
+                node.swap(i, rng.random_range(0..=i));
+            }
+            let mut idx2xyz = [[0f64; 3]; 10];
+            for i in 0..10 {
+                idx2xyz[node[i]] = xyz[i];
+            }
+            let mut sum = 0.;
+            for f in [flag, flag_flip] {
+                let (tets, ntet) = isosurface_stuffing_clip(&f, &node);
+                for t in &tets[..ntet] {
+                    let v = volume(
+                        &idx2xyz[t[0]],
+                        &idx2xyz[t[1]],
+                        &idx2xyz[t[2]],
+                        &idx2xyz[t[3]],
+                    );
+                    assert!(v > -1.0e-12, "{f:?} {v}");
+                    sum += v;
+                }
+            }
+            assert!((sum - vol).abs() < 1.0e-10, "{flag:?} {sum} {vol}");
+        }
+    }
+}
