@@ -370,6 +370,17 @@ fn test_w_inverse_distance_cubic_integrated_over_wedge() {
 
 // ----------------------------------------------
 
+/// Finds the point on the triangle `(q0, q1, q2)` closest to the point `ps`.
+///
+/// Returns `(near_pos, r0, r1)`, where `near_pos` is the closest point and `(r0, r1)` are
+/// its barycentric weights on `q0` and `q1`. The weight on `q2` is `1 - r0 - r1`.
+///
+/// It first projects `ps` onto the triangle's plane. If the projection falls inside the
+/// triangle, that projection is the answer. Otherwise the closest point lies on the
+/// boundary, so it finds the closest point on each of the three edges and returns the
+/// nearest of them. In that case one of the barycentric weights is zero.
+///
+/// For a fast `f64` version, see [`nearest_to_point3_fast`].
 pub fn nearest_to_point3<T>(q0: &[T; 3], q1: &[T; 3], q2: &[T; 3], ps: &[T; 3]) -> ([T; 3], T, T)
 where
     T: num_traits::Float + std::fmt::Debug,
@@ -964,4 +975,49 @@ where
             r0 * self.p0[2] + r1 * self.p1[2] + r2 * self.p2[2],
         ]
     }
+}
+
+/// Circumcenter of a triangle in 3D (the center of the circle through the three
+/// vertices, lying on the plane of the triangle).
+pub fn circumcenter<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3]) -> [T; 3]
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    // barycentric weights a_i * (a_j + a_k - a_i), where a_i is the squared length
+    // of the edge opposite to the vertex i
+    let a0 = p1.sub(p2).squared_norm();
+    let a1 = p2.sub(p0).squared_norm();
+    let a2 = p0.sub(p1).squared_norm();
+    let b0 = a0 * (a1 + a2 - a0);
+    let b1 = a1 * (a0 + a2 - a1);
+    let b2 = a2 * (a0 + a1 - a2);
+    let sum = T::one() / (b0 + b1 + b2);
+    let (c0, c1, c2) = (b0 * sum, b1 * sum, b2 * sum);
+    std::array::from_fn(|i| p0[i] * c0 + p1[i] * c1 + p2[i] * c2)
+}
+
+#[test]
+fn test_circumcenter() {
+    use crate::vec3::Vec3;
+    let p0 = [1.3f64, 2.1, -0.4];
+    let p1 = [3.2, 2.1, 0.7];
+    let p2 = [1.5, 2.5, 1.9];
+    let cc = circumcenter(&p0, &p1, &p2);
+    let d0 = cc.sub(&p0).norm();
+    assert!((cc.sub(&p1).norm() - d0).abs() < 1.0e-10);
+    assert!((cc.sub(&p2).norm() - d0).abs() < 1.0e-10);
+    // on the plane of the triangle
+    let n = p1.sub(&p0).cross(&p2.sub(&p0));
+    assert!(cc.sub(&p0).dot(&n).abs() < 1.0e-10);
+    // agrees with the 2D version for a triangle on the z = 0 plane
+    let q = [[1.3f64, 2.1], [3.2, 2.1], [1.5, 2.5]];
+    let cc2 = crate::tri2::circumcenter(&q[0], &q[1], &q[2]);
+    let cc3 = circumcenter(
+        &[q[0][0], q[0][1], 0.],
+        &[q[1][0], q[1][1], 0.],
+        &[q[2][0], q[2][1], 0.],
+    );
+    assert!((cc3[0] - cc2[0]).abs() < 1.0e-10 && (cc3[1] - cc2[1]).abs() < 1.0e-10);
+    assert_eq!(cc3[2], 0.);
 }

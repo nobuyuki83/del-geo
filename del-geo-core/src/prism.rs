@@ -11,7 +11,8 @@ pub const EDGE2NODE: [[usize; 2]; 9] = [
 ];
 
 pub const FACE2IDX: [usize; 6] = [0, 3, 7, 11, 15, 18];
-pub const IDX2NODE: [usize; 18] = [0, 1, 2, 0, 3, 4, 1, 1, 4, 5, 2, 2, 5, 3, 0, 3, 5, 4];
+/// nodes of each face, ordered counter-clockwise seen from outside (outward normal)
+pub const IDX2NODE: [usize; 18] = [0, 2, 1, 0, 1, 4, 3, 1, 2, 5, 4, 2, 0, 3, 5, 3, 4, 5];
 
 pub fn shapefunc<Real>(pco: &[Real; 3]) -> [Real; 6]
 where
@@ -299,6 +300,30 @@ where
 }
 
 #[test]
+fn test_face_orientation_outward() {
+    let p: [[f64; 3]; 6] = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [0., 0., 1.],
+        [1., 0., 1.],
+        [0., 1., 1.],
+    ];
+    let vol = volume(&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], 2);
+    assert!((vol - 0.5).abs() < 1.0e-8, "{vol}");
+    // divergence theorem: the faces enclose the volume iff they are oriented outward
+    let mut vol_faces = 0.;
+    for i_face in 0..5 {
+        let nofa = &IDX2NODE[FACE2IDX[i_face]..FACE2IDX[i_face + 1]];
+        for k in 1..nofa.len() - 1 {
+            let (a, b, c) = (&p[nofa[0]], &p[nofa[k]], &p[nofa[k + 1]]);
+            vol_faces += crate::vec3::dot(a, &crate::vec3::cross(b, c)) / 6.;
+        }
+    }
+    assert!((vol_faces - vol).abs() < 1.0e-8, "{vol_faces} {vol}");
+}
+
+#[test]
 fn test_nearest_to_origin() {
     // prism with bottom triangle in z=2 plane, top in z=4 plane
     // the origin projects onto the interior of the bottom face: (0,0,2) has bary coords (0.25,0.25,0.5)
@@ -365,7 +390,7 @@ where
 {
     let (c, e, q) = (corner, edge, quad);
     // Midpoint-subdivide each triangular face into 4 sub-triangles, split vertically at mid-level.
-    // quad: [0]=face(0,3,4,1), [1]=face(1,4,5,2), [2]=face(2,5,3,0)
+    // quad: [0]=face(0,1,4,3), [1]=face(1,2,5,4), [2]=face(2,0,3,5)
     // edge: [0..2]=bottom tri, [3..5]=top tri, [6..8]=verticals (0-3, 1-4, 2-5)
     [
         [c[0], e[0], e[2], e[6], q[0], q[2]], // col A (corner 0), bottom half

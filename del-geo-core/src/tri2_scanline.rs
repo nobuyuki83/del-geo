@@ -1,3 +1,13 @@
+/// Iterator over the pixels covered by a 2D triangle, in scanline order.
+///
+/// Pixel `[ix, iy]` occupies `[ix, ix+1) x [iy, iy+1)`, and it is yielded when its center
+/// `(ix+0.5, iy+0.5)` lies inside the triangle (up to a small epsilon). Pixels are yielded
+/// row by row (increasing `iy`), and left to right (increasing `ix`) within each row.
+/// The vertex winding (CW or CCW) does not matter.
+///
+/// The coverage test is slightly conservative: pixels whose centers lie exactly on, or
+/// within about `5e-4` of, an edge may be included. Callers that need an exact test should
+/// re-check each pixel center, e.g. with `crate::tri2::is_inside`.
 pub struct TriangleScanlineIter {
     v0: [f32; 2],
     v1: [f32; 2],
@@ -16,12 +26,20 @@ pub struct TriangleScanlineIter {
 }
 
 impl TriangleScanlineIter {
+    /// Creates an iterator over the pixels covered by the triangle `(v0, v1, v2)`.
+    ///
+    /// The vertices are given in pixel coordinates.
     pub fn new(v0: [f32; 2], v1: [f32; 2], v2: [f32; 2]) -> Self {
         let min_y = v0[1].min(v1[1]).min(v2[1]);
         let max_y = v0[1].max(v1[1]).max(v2[1]);
 
-        let py_start = (min_y - 0.5).ceil() as i32;
-        let py_end = (max_y - 0.5).floor() as i32;
+        // Rows whose center `py+0.5` is in `[min_y, max_y]`: `py` goes from
+        // `ceil(min_y-0.5)` to `floor(max_y-0.5)`. The range is widened by `EPS_Y` so that
+        // a row whose center touches a top or bottom vertex is not lost to f32 rounding.
+        // Rows with no span are skipped in `setup_span`.
+        const EPS_Y: f32 = 5e-4;
+        let py_start = (min_y - 0.5 - EPS_Y).ceil() as i32;
+        let py_end = (max_y - 0.5 + EPS_Y).floor() as i32;
 
         Self {
             v0,
@@ -35,6 +53,11 @@ impl TriangleScanlineIter {
         }
     }
 
+    /// Returns the x-coordinate where the edge `p0`-`p1` crosses the horizontal line at
+    /// height `y`, or `None` if the edge does not reach that height.
+    ///
+    /// A horizontal edge returns `None`. The two non-horizontal edges that meet at its
+    /// endpoints already give the span.
     fn edge_intersect(p0: [f32; 2], p1: [f32; 2], y: f32) -> Option<f32> {
         if (p1[1] - p0[1]).abs() < f32::EPSILON {
             return None;
@@ -42,7 +65,12 @@ impl TriangleScanlineIter {
         let ymin = p0[1].min(p1[1]);
         let ymax = p0[1].max(p1[1]);
 
-        if y < ymin || y >= ymax {
+        // Both ends are inclusive, and the range is widened by `EPS_E`, so a scanline that
+        // passes through a vertex hits both edges meeting there. If `y` is slightly outside
+        // the edge, `t` is slightly outside [0,1] and the extrapolated x stays close to
+        // the vertex.
+        const EPS_E: f32 = 5e-4;
+        if y < ymin - EPS_E || y > ymax + EPS_E {
             return None;
         }
 
@@ -50,6 +78,10 @@ impl TriangleScanlineIter {
         Some(p0[0] + t * (p1[0] - p0[0]))
     }
 
+    /// Moves to the first row at or after `self.py` that has a non-empty span of covered
+    /// pixels, and stores that span in `cur_x..=x_end`.
+    ///
+    /// Sets `has_span = false` when no rows remain.
     fn setup_span(&mut self) {
         self.has_span = false;
 

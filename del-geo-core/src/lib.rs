@@ -43,6 +43,7 @@ pub mod matn_row_major;
 pub mod ndc;
 pub mod obb2;
 pub mod plane;
+pub mod point3_kelvinlet;
 pub mod polynomial_root;
 pub mod prism;
 pub mod pyramid;

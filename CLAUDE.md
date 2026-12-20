@@ -1,5 +1,12 @@
 # CLAUDE.md
 
+## Code organization
+
+- `del-geo-core` is the home of primitive-wise operations: computations on a single geometric primitive such as a point, line/edge, triangle, or tetrahedron (e.g., an analytic kernel integral over a triangle, a point-source kernel evaluation).
+- Name modules after the primitive and dimension, optionally followed by the topic (e.g., `tri3.rs`, `edge2.rs`, `tri3_kelvinlet.rs`, `point3_kelvinlet.rs`).
+- Mesh-level operations (topology, BVH, iteration over many elements) belong to `del-msh` (at `../del-msh`), which calls the functions here.
+- Take plain arrays (e.g., `&[T; 3]`, `&[[T; 3]; 3]`) as arguments rather than types defined in downstream crates.
+
 ## Committing changes
 
 When asked to commit, follow these steps in order:
