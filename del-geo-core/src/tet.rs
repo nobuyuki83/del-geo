@@ -571,3 +571,379 @@ fn test_isosurface_stuffing_clip() {
         }
     }
 }
+
+/// gradient of the linear shape functions
+///
+/// # return
+/// `dndx[i_node][i_dim]`, or `None` if the tetrahedron is degenerate
+pub fn dndx<T>(node2xyz: &[[T; 3]; 4]) -> Option<[[T; 3]; 4]>
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let [p0, p1, p2, p3] = node2xyz;
+    let basis = crate::mat3_col_major::from_columns(&p1.sub(p0), &p2.sub(p0), &p3.sub(p0));
+    let b = crate::mat3_col_major::try_inverse(&basis)?;
+    let d1 = [b[0], b[3], b[6]];
+    let d2 = [b[1], b[4], b[7]];
+    let d3 = [b[2], b[5], b[8]];
+    let d0 = crate::vec3::add_three(&d1, &d2, &d3).scale(-T::one());
+    Some([d0, d1, d2, d3])
+}
+
+/// deformation gradient (column-major 3x3 matrix)
+///
+/// * `dndx` - gradient of the shape functions of the undeformed shape computed by [`dndx`].
+///   This is also the derivative of the deformation gradient,
+///   i.e., `dF[i][j] / dp_def[i_node][i] = dndx[i_node][j]`
+/// * `p_def` - deformed vertex positions
+pub fn deformation_gradient<T>(dndx: &[[T; 3]; 4], p_def: &[[T; 3]; 4]) -> [T; 9]
+where
+    T: num_traits::Float,
+{
+    let mut f = [T::zero(); 9];
+    for i_node in 0..4 {
+        crate::mat3_col_major::add_in_place_scaled_outer_product(
+            &mut f,
+            T::one(),
+            &p_def[i_node],
+            &dndx[i_node],
+        );
+    }
+    f
+}
+
+/// Singular value decomposition `F = U * S * V^T` where `U` and `V` are rotation matrices.
+/// If `det(F) < 0`, the singular value with the smallest magnitude is negative.
+///
+/// Returns `None` if the rank of `F` is less than two.
+#[allow(clippy::type_complexity)]
+fn svd_with_rotations<T>(f: &[T; 9]) -> Option<([T; 9], [T; 3], [T; 9])>
+where
+    T: num_traits::Float + num_traits::FloatConst,
+{
+    use crate::vec3::Vec3;
+    let mode = crate::mat3_sym::EigenDecompositionModes::JacobiNumIter(30);
+    let (u, mut s, v) = crate::mat3_col_major::svd(f, mode)?;
+    let mut k = 0; // index of the smallest singular value
+    for i in 1..3 {
+        if s[i] < s[k] {
+            k = i;
+        }
+    }
+    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+    if s[i].min(s[j]) <= T::epsilon().sqrt() * s[i].max(s[j]) {
+        return None;
+    }
+    // Set the `k`-th singular vectors from the others, as they may be flipped or undefined
+    let (u0, u1, u2) = crate::mat3_col_major::to_columns(&u);
+    let (v0, v1, v2) = crate::mat3_col_major::to_columns(&v);
+    let (mut u, mut v) = ([u0, u1, u2], [v0, v1, v2]);
+    u[k] = u[i].cross(&u[j]);
+    v[k] = v[i].cross(&v[j]);
+    s[k] = u[k].dot(&crate::mat3_col_major::mult_vec(f, &v[k]));
+    let u = crate::mat3_col_major::from_columns(&u[0], &u[1], &u[2]);
+    let v = crate::mat3_col_major::from_columns(&v[0], &v[1], &v[2]);
+    Some((u, s, v))
+}
+
+/// 1st Piola-Kirchhoff stress and its derivative
+/// for an isotropic energy density given by the principal stretches
+///
+/// * `f` - deformation gradient (column-major 3x3 matrix)
+/// * `energy` - see [`wdwddw_invertible_fem`]
+///
+/// # return
+/// `(w, p, dpdf)`, or `None` if the rank of `f` is less than two
+/// * `w` - energy density
+/// * `p` - 1st Piola-Kirchhoff stress `dw/df` (column-major 3x3 matrix)
+/// * `dpdf[i + 3 * j][k + 3 * l]` - derivative of `p[i + 3 * j]` w.r.t. `f[k + 3 * l]`
+#[allow(clippy::type_complexity)]
+pub fn piola_kirchhoff_1st_from_principal_stretches<T, E>(
+    f: &[T; 9],
+    energy: E,
+) -> Option<(T, [T; 9], [[T; 9]; 9])>
+where
+    T: num_traits::Float + num_traits::FloatConst,
+    E: Fn(&[T; 3]) -> (T, [T; 3], [[T; 3]; 3]),
+{
+    use crate::mat3_col_major::Mat3ColMajor;
+    let zero = T::zero();
+    let half = T::one() / (T::one() + T::one());
+    let (u, s, v) = svd_with_rotations(f)?;
+    let vt = v.transpose();
+    let (w, dw, ddw) = energy(&s);
+    let p = u
+        .mult_mat_col_major(&crate::mat3_col_major::from_diagonal(&dw))
+        .mult_mat_col_major(&vt);
+    // For `dG = U^T * dF * V`, the off-diagonal part of `dQ = U^T * dP * V` is
+    // `dQ[i][j] = a[i][j] * dG[i][j] + b[i][j] * dG[j][i]`
+    let mut a = [[zero; 3]; 3];
+    let mut b = [[zero; 3]; 3];
+    let thres = T::epsilon().sqrt() * s.iter().fold(zero, |m, v| m.max(v.abs()));
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let ddw_ave = (ddw[i][i] + ddw[j][j]) * half;
+        // stiffness for the symmetric and the anti-symmetric parts of `dG`.
+        // The limits are used where the denominators vanish.
+        let sym = if (s[i] - s[j]).abs() > thres {
+            (dw[i] - dw[j]) / (s[i] - s[j])
+        } else {
+            ddw_ave - ddw[i][j]
+        };
+        let asym = if (s[i] + s[j]).abs() > thres {
+            (dw[i] + dw[j]) / (s[i] + s[j])
+        } else {
+            ddw_ave + ddw[i][j]
+        };
+        a[i][j] = (sym + asym) * half;
+        b[i][j] = (sym - asym) * half;
+        a[j][i] = a[i][j];
+        b[j][i] = b[i][j];
+    }
+    let mut dpdf = [[zero; 9]; 9];
+    for (k, l) in itertools::iproduct!(0..3, 0..3) {
+        let dg = |i: usize, j: usize| u[k + 3 * i] * v[l + 3 * j];
+        let mut dq = [zero; 9];
+        for (i, j) in itertools::iproduct!(0..3, 0..3) {
+            dq[i + 3 * j] = if i == j {
+                ddw[i][0] * dg(0, 0) + ddw[i][1] * dg(1, 1) + ddw[i][2] * dg(2, 2)
+            } else {
+                a[i][j] * dg(i, j) + b[i][j] * dg(j, i)
+            };
+        }
+        let dp = u.mult_mat_col_major(&dq).mult_mat_col_major(&vt);
+        for ij in 0..9 {
+            dpdf[ij][k + 3 * l] = dp[ij];
+        }
+    }
+    Some((w, p, dpdf))
+}
+
+/// energy density of the invertible FEM and its 1st and 2nd derivatives
+///
+/// This is a port of `WdWddW_InvertibleFEM` in delfem2.
+/// Note that the energy is **not** multiplied by the volume of the tetrahedron.
+///
+/// * `p_ini` - undeformed vertex positions
+/// * `p_def` - deformed vertex positions, which can be flat or inverted
+/// * `energy` - isotropic energy density. This takes the three principal stretches `s` and
+///   returns `(w, dw/ds, ddw/dsds)`. This needs to be symmetric for the permutation of `s`.
+///   The stretch with the smallest magnitude is negative if the tetrahedron is inverted.
+///
+/// # return
+/// `(w, dw, ddw)`, or `None` if the undeformed shape is degenerate or
+/// the deformed shape collapses into a line or a point
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 3x3 matrix).
+///   This is not projected to be positive semi-definite.
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_invertible_fem<T, E>(
+    p_ini: &[[T; 3]; 4],
+    p_def: &[[T; 3]; 4],
+    energy: E,
+) -> Option<(T, [[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float + num_traits::FloatConst,
+    E: Fn(&[T; 3]) -> (T, [T; 3], [[T; 3]; 3]),
+{
+    let zero = T::zero();
+    let dndx = dndx(p_ini)?;
+    let f = deformation_gradient(&dndx, p_def);
+    let (w, p, dpdf) = piola_kirchhoff_1st_from_principal_stretches(&f, energy)?;
+    let dw = dndx.map(|d| crate::mat3_col_major::mult_vec(&p, &d));
+    let mut ddw = [[[zero; 9]; 4]; 4];
+    for (i_node, j_node) in itertools::iproduct!(0..4, 0..4) {
+        for (i, j, k, l) in itertools::iproduct!(0..3, 0..3, 0..3, 0..3) {
+            ddw[i_node][j_node][i + 3 * j] = ddw[i_node][j_node][i + 3 * j]
+                + dpdf[i + 3 * k][j + 3 * l] * dndx[i_node][k] * dndx[j_node][l];
+        }
+    }
+    Some((w, dw, ddw))
+}
+
+#[cfg(test)]
+mod tests_invertible_fem {
+    use super::*;
+    use crate::mat3_col_major::Mat3ColMajor;
+    use rand::SeedableRng;
+
+    type Tet = [[f64; 3]; 4];
+
+    /// `0.5 * sum_i (s_i - 1)^2 + 0.5 * c * (s_0 * s_1 * s_2 - 1)^2`
+    fn energy(s: &[f64; 3], c: f64) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+        let vol = s[0] * s[1] * s[2] - 1.;
+        let dvol = [s[1] * s[2], s[2] * s[0], s[0] * s[1]];
+        let w = s.iter().map(|v| 0.5 * (v - 1.).powi(2)).sum::<f64>() + 0.5 * c * vol * vol;
+        let dw = std::array::from_fn(|i| s[i] - 1. + c * vol * dvol[i]);
+        let ddw = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                if i == j {
+                    1. + c * dvol[i] * dvol[i]
+                } else {
+                    c * (dvol[i] * dvol[j] + vol * s[3 - i - j])
+                }
+            })
+        });
+        (w, dw, ddw)
+    }
+
+    fn assert_close(num: f64, ana: f64) {
+        assert!(
+            (num - ana).abs() < 1.0e-4 * (1.0 + ana.abs()),
+            "{num} {ana}"
+        );
+    }
+
+    fn sample_tet(rng: &mut rand_chacha::ChaChaRng) -> Tet {
+        std::array::from_fn(|_| crate::vec3::sample_unit_cube(rng))
+    }
+
+    fn sample_tet_ini(rng: &mut rand_chacha::ChaChaRng) -> Tet {
+        loop {
+            let p = sample_tet(rng);
+            if volume(&p[0], &p[1], &p[2], &p[3]) > 0.02 {
+                return p;
+            }
+        }
+    }
+
+    /// The energy is not smooth where the sum of two singular values is zero
+    fn is_smooth(f: &[f64; 9]) -> bool {
+        let (_, s, _) = svd_with_rotations(f).unwrap();
+        [(0, 1), (1, 2), (2, 0)]
+            .iter()
+            .all(|&(i, j)| s[i] + s[j] > 0.2)
+    }
+
+    /// compare the derivatives with the central difference
+    fn check_wdwddw(p_ini: &Tet, p_def: &Tet, c: f64) {
+        let eps = 1.0e-5;
+        let eval = |p: &Tet| wdwddw_invertible_fem(p_ini, p, |s| energy(s, c)).unwrap();
+        let (_, dw, ddw) = eval(p_def);
+        for (j_node, j_dim) in itertools::iproduct!(0..4, 0..3) {
+            let (mut pp, mut pm) = (*p_def, *p_def);
+            pp[j_node][j_dim] += eps;
+            pm[j_node][j_dim] -= eps;
+            let (wp, dwp, _) = eval(&pp);
+            let (wm, dwm, _) = eval(&pm);
+            assert_close((wp - wm) / (2. * eps), dw[j_node][j_dim]);
+            for (i_node, i_dim) in itertools::iproduct!(0..4, 0..3) {
+                let num = (dwp[i_node][i_dim] - dwm[i_node][i_dim]) / (2. * eps);
+                let ana = ddw[i_node][j_node][i_dim + 3 * j_dim];
+                assert_close(num, ana);
+                assert_close(ddw[j_node][i_node][j_dim + 3 * i_dim], ana);
+            }
+        }
+    }
+
+    #[test]
+    fn test_deformation_gradient() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        for _itr in 0..100 {
+            let p_ini = sample_tet_ini(&mut rng);
+            let p_def = sample_tet(&mut rng);
+            let f = deformation_gradient(&dndx(&p_ini).unwrap(), &p_def);
+            for i in 1..4 {
+                let e_ini = crate::vec3::sub(&p_ini[i], &p_ini[0]);
+                let e_def = crate::vec3::sub(&p_def[i], &p_def[0]);
+                let diff = crate::vec3::sub(&f.mult_vec(&e_ini), &e_def);
+                assert!(crate::vec3::norm(&diff) < 1.0e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn test_svd_with_rotations() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        for _itr in 0..100 {
+            let p_ini = sample_tet_ini(&mut rng);
+            let f = deformation_gradient(&dndx(&p_ini).unwrap(), &sample_tet(&mut rng));
+            let (u, s, v) = svd_with_rotations(&f).unwrap();
+            assert!((u.determinant() - 1.).abs() < 1.0e-8);
+            assert!((v.determinant() - 1.).abs() < 1.0e-8);
+            let usvt = u
+                .mult_mat_col_major(&crate::mat3_col_major::from_diagonal(&s))
+                .mult_mat_col_major(&v.transpose());
+            assert!(usvt.sub(&f).norm() < 1.0e-8 * (1. + f.norm()));
+        }
+    }
+
+    #[test]
+    fn test_piola_kirchhoff_1st() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        let eps = 1.0e-5;
+        let mut num_checked = 0;
+        for _itr in 0..200 {
+            let p_ini = sample_tet_ini(&mut rng);
+            let f = deformation_gradient(&dndx(&p_ini).unwrap(), &sample_tet(&mut rng));
+            if !is_smooth(&f) {
+                continue;
+            }
+            num_checked += 1;
+            let eval = |f: &[f64; 9]| {
+                piola_kirchhoff_1st_from_principal_stretches(f, |s| energy(s, 0.)).unwrap()
+            };
+            let (_, p, dpdf) = eval(&f);
+            for kl in 0..9 {
+                let (mut fp, mut fm) = (f, f);
+                fp[kl] += eps;
+                fm[kl] -= eps;
+                let (wp, pp, _) = eval(&fp);
+                let (wm, pm, _) = eval(&fm);
+                assert_close((wp - wm) / (2. * eps), p[kl]);
+                for ij in 0..9 {
+                    assert_close((pp[ij] - pm[ij]) / (2. * eps), dpdf[ij][kl]);
+                    assert_close(dpdf[kl][ij], dpdf[ij][kl]);
+                }
+            }
+        }
+        assert!(num_checked > 50, "{num_checked}");
+    }
+
+    #[test]
+    fn test_wdwddw_invertible_fem() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        let (mut num_regular, mut num_inverted) = (0, 0);
+        for _itr in 0..400 {
+            let p_ini = sample_tet_ini(&mut rng);
+            let p_def = sample_tet(&mut rng);
+            let f = deformation_gradient(&dndx(&p_ini).unwrap(), &p_def);
+            if !is_smooth(&f) || f.norm() > 5. {
+                continue;
+            }
+            if f.determinant() > 0. {
+                num_regular += 1;
+            } else {
+                num_inverted += 1;
+            }
+            check_wdwddw(&p_ini, &p_def, 0.);
+            check_wdwddw(&p_ini, &p_def, 0.3);
+        }
+        assert!(
+            num_regular > 20 && num_inverted > 20,
+            "{num_regular} {num_inverted}"
+        );
+    }
+
+    /// singular values are identical for the rigid motion, and one of them is zero for a flat shape
+    #[test]
+    fn test_wdwddw_invertible_fem_rigid_and_flat() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, -0.7, 0.5]);
+        for _itr in 0..20 {
+            let p_ini = sample_tet_ini(&mut rng);
+            for p_def in [p_ini, p_ini.map(|p| rot.mult_vec(&p))] {
+                let (w, dw, _) = wdwddw_invertible_fem(&p_ini, &p_def, |s| energy(s, 0.3)).unwrap();
+                assert!(w.abs() < 1.0e-14);
+                assert!(dw.as_flattened().iter().all(|v| v.abs() < 1.0e-6));
+                check_wdwddw(&p_ini, &p_def, 0.3);
+            }
+            // exactly flat
+            let p_flat = p_ini.map(|p| [p[0], p[1], 0.]);
+            check_wdwddw(&p_ini, &p_flat, 0.3);
+        }
+        // collapsed into a point
+        let p_ini = sample_tet_ini(&mut rng);
+        assert!(wdwddw_invertible_fem(&p_ini, &[[0.; 3]; 4], |s| energy(s, 0.)).is_none());
+    }
+}

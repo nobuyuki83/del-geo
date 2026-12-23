@@ -953,3 +953,140 @@ where
         [q[4], ct, q[3], e[11], e[7], q[5], e[6], c[7]], // (−1,+1,+1)
     ]
 }
+
+/// integrate the energy density of the hyper-elastic solid over the element
+#[allow(clippy::type_complexity)]
+fn wdwddw_solidhyper<Real>(
+    p_ini: &[[Real; 3]; 8],
+    p_def: &[[Real; 3]; 8],
+    i_gauss_degree: usize,
+    energy_density: impl Fn(&[[Real; 3]; 3]) -> crate::eqn_solidhyper::EnergyDensity<Real, 3>,
+) -> (Real, [[Real; 3]; 8], [[[Real; 9]; 8]; 8])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    use crate::eqn_solidhyper as eqn;
+    use crate::quadrature_line::QuadratureLine;
+    let zero = Real::zero();
+    let quadrature: &[[Real; 2]] = crate::quadrature_line::Quad::<Real>::hoge(i_gauss_degree);
+    let nq = quadrature.len();
+    let mut w = zero;
+    let mut dw = [[zero; 3]; 8];
+    let mut ddw = [[[zero; 9]; 8]; 8];
+    for (ir0, ir1, ir2) in itertools::iproduct!(0..nq, 0..nq, 0..nq) {
+        let (dndx, detwei) = grad_shapefunc(p_ini, quadrature, ir0, ir1, ir2);
+        let f = eqn::deformation_gradient(&dndx, p_def);
+        let density = energy_density(&eqn::right_cauchy_green(&f));
+        eqn::add_wdwddw((&mut w, &mut dw, &mut ddw), &f, &dndx, &density, detwei);
+    }
+    (w, dw, ddw)
+}
+
+/// elastic energy of the 2nd order Mooney-Rivlin material with the reduced invariants
+///
+/// This is a port of `AddWdWddW_Solid3HyperMooneyrivlin2Reduced_Hex` in delfem2.
+/// See [`crate::eqn_solidhyper::mooney_rivlin2_reduced`] for the energy density.
+///
+/// * `p_ini` - undeformed node positions
+/// * `p_def` - deformed node positions (delfem2 takes the displacement instead)
+/// * `c1`, `c2` - parameters of the material
+/// * `i_gauss_degree` - index of the Gaussian quadrature (`i_gauss_degree + 1` points in each axis)
+///
+/// # Return
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 3x3 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_mooney_rivlin2_reduced<Real>(
+    p_ini: &[[Real; 3]; 8],
+    p_def: &[[Real; 3]; 8],
+    c1: Real,
+    c2: Real,
+    i_gauss_degree: usize,
+) -> (Real, [[Real; 3]; 8], [[[Real; 9]; 8]; 8])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    wdwddw_solidhyper(p_ini, p_def, i_gauss_degree, |c| {
+        crate::eqn_solidhyper::mooney_rivlin2_reduced(c, c1, c2)
+    })
+}
+
+/// elastic energy to penalize the volume change
+///
+/// This is a port of `AddWdWddW_Solid3Compression_Hex` in delfem2.
+/// See [`crate::eqn_solidhyper::compression`] for the energy density.
+///
+/// * `stiff` - stiffness against the volume change
+///
+/// The other arguments and the return value are the same as [`wdwddw_mooney_rivlin2_reduced`].
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_compression<Real>(
+    p_ini: &[[Real; 3]; 8],
+    p_def: &[[Real; 3]; 8],
+    stiff: Real,
+    i_gauss_degree: usize,
+) -> (Real, [[Real; 3]; 8], [[[Real; 9]; 8]; 8])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    wdwddw_solidhyper(p_ini, p_def, i_gauss_degree, |c| {
+        crate::eqn_solidhyper::compression(c, stiff)
+    })
+}
+
+#[cfg(test)]
+mod tests_solidhyper {
+    use super::*;
+    use crate::eqn_solidhyper::tests::{assert_close, check_wdwddw, perturb_nodes};
+
+    #[test]
+    fn test_wdwddw_solidhyper() {
+        for seed in 0..5 {
+            let p_ini = perturb_nodes(&HEX_SIGN, 0.1, seed);
+            let p_def = perturb_nodes(&p_ini, 0.2, 100 + seed);
+            for i_gauss in 0..2 {
+                check_wdwddw(&p_def, |p| {
+                    wdwddw_mooney_rivlin2_reduced(&p_ini, p, 1.3, 0.7, i_gauss)
+                });
+                check_wdwddw(&p_def, |p| wdwddw_compression(&p_ini, p, 1.9, i_gauss));
+            }
+        }
+    }
+
+    /// uniform deformation of a distorted element followed by a rigid motion
+    #[test]
+    fn test_uniform_deformation() {
+        let p_ini = perturb_nodes(&HEX_SIGN, 0.1, 0);
+        let [p0, p1, p2, p3, p4, p5, p6, p7] = &p_ini;
+        let vol = volume(p0, p1, p2, p3, p4, p5, p6, p7, 1);
+        let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, -0.7, 0.5]);
+        let deform = |s: [f64; 3], k: f64| {
+            p_ini.map(|[x, y, z]| {
+                let q = [s[0] * x + k * y, s[1] * y, s[2] * z];
+                crate::vec3::add(&crate::mat3_col_major::mult_vec(&rot, &q), &[0.1, 0.2, 0.3])
+            })
+        };
+        // rigid
+        let p_def = deform([1.; 3], 0.);
+        for (w, dw, _) in [
+            wdwddw_mooney_rivlin2_reduced(&p_ini, &p_def, 1.3, 0.7, 1),
+            wdwddw_compression(&p_ini, &p_def, 1.9, 1),
+        ] {
+            assert!(w.abs() < 1.0e-12);
+            assert!(dw.as_flattened().iter().all(|v| v.abs() < 1.0e-12));
+        }
+        // simple shear
+        let k = 0.4;
+        let (w, _, _) = wdwddw_mooney_rivlin2_reduced(&p_ini, &deform([1.; 3], k), 1.3, 0.7, 1);
+        assert_close(w, vol * (1.3 + 0.7) * k * k, 1.0e-12);
+        // stretch
+        let s: [f64; 3] = [1.2, 0.9, 1.1];
+        let (w, _, _) = wdwddw_compression(&p_ini, &deform(s, 0.), 1.9, 1);
+        let i3 = (s[0] * s[1] * s[2]).powi(2);
+        assert_close(w, vol * 0.5 * 1.9 * (i3 - 1.) * (i3 - 1.), 1.0e-12);
+    }
+}

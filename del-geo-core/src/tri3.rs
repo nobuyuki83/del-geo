@@ -1021,3 +1021,163 @@ fn test_circumcenter() {
     assert!((cc3[0] - cc2[0]).abs() < 1.0e-10 && (cc3[1] - cc2[1]).abs() < 1.0e-10);
     assert_eq!(cc3[2], 0.);
 }
+
+/// MIPS (Most Isometric Parametrizations) energy and its 1st and 2nd derivatives
+///
+/// The energy is `A * (s0 / s1 + s1 / s0) * (s0 * s1 + 1 / (s0 * s1))`, where `s0` and `s1` are
+/// the principal stretches and `A` is the undeformed area. This takes the minimum `4 * A`
+/// for the isometric deformation, and becomes infinite when the deformed triangle is degenerate.
+///
+/// This is based on `WdWddW_MIPS` in delfem2, but the energy is different: the conformal part in
+/// delfem2 is not divided by the deformed area, so its minimum is not the isometric deformation.
+///
+/// * `p_ini` - undeformed vertex positions
+/// * `p_def` - deformed vertex positions
+///
+/// # return
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 3x3 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_mips<T>(
+    p_ini: &[[T; 3]; 3],
+    p_def: &[[T; 3]; 3],
+) -> (T, [[T; 3]; 3], [[[T; 9]; 3]; 3])
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::{add_in_place_scaled_outer_product, from_vec3_to_skew_mat};
+    use crate::vec3::Vec3;
+    let zero = T::zero();
+    let one = T::one();
+    let two = one + one;
+    let half = one / two;
+    let four = two + two;
+    // edge vector opposite to each vertex
+    let opposite_edges = |p: &[[T; 3]; 3]| [p[2].sub(&p[1]), p[0].sub(&p[2]), p[1].sub(&p[0])];
+    let area_ini = area(&p_ini[0], &p_ini[1], &p_ini[2]);
+    let sqlen_ini = opposite_edges(p_ini).map(|e| e.squared_norm());
+    let e = opposite_edges(p_def);
+    let n = normal(&p_def[0], &p_def[1], &p_def[2]);
+    let area_def = n.norm() * half;
+
+    // conformal part: `ec = 0.5 * sum_ij t[i][j] * p_def[i].dot(p_def[j])`
+    let t: [[T; 3]; 3] = {
+        let [l0, l1, l2] = sqlen_ini;
+        let tmp = one / (four * area_ini);
+        let t01 = (l2 - l0 - l1) * tmp;
+        let t02 = (l1 - l2 - l0) * tmp;
+        let t12 = (l0 - l1 - l2) * tmp;
+        [
+            [two * l0 * tmp, t01, t02],
+            [t01, two * l1 * tmp, t12],
+            [t02, t12, two * l2 * tmp],
+        ]
+    };
+    // The coordinates are taken from `p_def[0]` to reduce the cancellation, as `sum_j t[i][j] = 0`
+    let q = p_def.map(|p| p.sub(&p_def[0]));
+    let dec = t.map(|ti| crate::vec3::add(&q[1].scale(ti[1]), &q[2].scale(ti[2])));
+    let ec = (dec[1].dot(&q[1]) + dec[2].dot(&q[2])) * half;
+
+    // The energy is `ec * ea`, where `ec = area_ini * (s0^2 + s1^2)` and
+    // `ea = (area_ini / area_def) * (area_ini / area_def + area_def / area_ini)`
+    let sqratio = (area_ini / area_def).powi(2);
+    let ea = one + sqratio;
+    let dea = -two * sqratio / area_def;
+    let ddea = (four + two) * sqratio / (area_def * area_def);
+
+    // derivative of `area_def`
+    let darea = e.map(|ei| n.cross(&ei).scale(one / (four * area_def)));
+
+    let w = ec * ea;
+    let dw = std::array::from_fn(|i| darea[i].scale(ec * dea).add(&dec[i].scale(ea)));
+    let skew_n = from_vec3_to_skew_mat(&n);
+    let mut ddw = [[[zero; 9]; 3]; 3];
+    for (i, j) in itertools::iproduct!(0..3, 0..3) {
+        let m = &mut ddw[i][j];
+        // coefficient of the hessian of the area
+        let c = ec * dea / (four * area_def);
+        let diag = c * e[i].dot(&e[j]) + ea * t[i][j];
+        m[0] = diag;
+        m[4] = diag;
+        m[8] = diag;
+        add_in_place_scaled_outer_product(m, -c, &e[j], &e[i]);
+        if i != j {
+            let sign = if j == (i + 1) % 3 { -one } else { one };
+            for k in 0..9 {
+                m[k] = m[k] + sign * c * skew_n[k];
+            }
+        }
+        add_in_place_scaled_outer_product(m, ec * ddea - four * c, &darea[i], &darea[j]);
+        add_in_place_scaled_outer_product(m, dea, &darea[i], &dec[j]);
+        add_in_place_scaled_outer_product(m, dea, &dec[i], &darea[j]);
+    }
+    (w, dw, ddw)
+}
+
+#[test]
+fn test_wdwddw_mips() {
+    use crate::vec3::Vec3;
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+    let mut sample_tri = || -> [[f64; 3]; 3] {
+        loop {
+            let p: [[f64; 3]; 3] = std::array::from_fn(|_| crate::vec3::sample_unit_cube(&mut rng));
+            let l = [p[0].sub(&p[1]), p[1].sub(&p[2]), p[2].sub(&p[0])].map(|e| e.norm());
+            if l.iter().all(|&l| l > 0.1) && area(&p[0], &p[1], &p[2]) > 0.05 {
+                return p;
+            }
+        }
+    };
+    let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, 1.0, 0.5]);
+    let eps = 1.0e-5;
+    let assert_close = |num: f64, ana: f64| {
+        assert!(
+            (num - ana).abs() < 1.0e-4 * (1.0 + ana.abs()),
+            "{num} {ana}"
+        );
+    };
+    for _itr in 0..100 {
+        let p_ini = sample_tri();
+        let area_ini = area(&p_ini[0], &p_ini[1], &p_ini[2]);
+        // isometric deformation gives the minimum
+        let p_rot = p_ini.map(|p| crate::mat3_col_major::mult_vec(&rot, &p));
+        let (w, dw, _) = wdwddw_mips(&p_ini, &p_rot);
+        assert!((w - 4. * area_ini).abs() < 1.0e-10);
+        assert!(dw.iter().all(|v| v.norm() < 1.0e-10));
+        for scale in [0.5, 0.9, 1.1, 2.0] {
+            let (w, _, _) = wdwddw_mips(&p_ini, &p_rot.map(|p| p.scale(scale)));
+            let w_ana = 2. * area_ini * (scale.powi(2) + 1. / scale.powi(2));
+            assert!((w - w_ana).abs() < 1.0e-10);
+        }
+        let p_general = sample_tri();
+        assert!(wdwddw_mips(&p_ini, &p_general).0 > 4. * area_ini);
+        for p_def in [p_rot, p_general] {
+            let (w0, dw0, ddw0) = wdwddw_mips(&p_ini, &p_def);
+            {
+                // compare with the definition using cotangents
+                let sq = |a: &[f64; 3], b: &[f64; 3]| a.sub(b).squared_norm();
+                let cots = cot(&p_def[0], &p_def[1], &p_def[2]);
+                let area_def = area(&p_def[0], &p_def[1], &p_def[2]);
+                let ec = (cots[0] * sq(&p_ini[1], &p_ini[2])
+                    + cots[1] * sq(&p_ini[2], &p_ini[0])
+                    + cots[2] * sq(&p_ini[0], &p_ini[1]))
+                    / 2.;
+                let ea = area_ini / area_def + area_def / area_ini;
+                assert!((w0 - ec * ea).abs() < 1.0e-10 * (1. + w0));
+            }
+            for (j_node, j_dim) in itertools::iproduct!(0..3, 0..3) {
+                let (mut pp, mut pm) = (p_def, p_def);
+                pp[j_node][j_dim] += eps;
+                pm[j_node][j_dim] -= eps;
+                let (wp, dwp, _) = wdwddw_mips(&p_ini, &pp);
+                let (wm, dwm, _) = wdwddw_mips(&p_ini, &pm);
+                assert_close((wp - wm) / (2. * eps), dw0[j_node][j_dim]);
+                for (i_node, i_dim) in itertools::iproduct!(0..3, 0..3) {
+                    let num = (dwp[i_node][i_dim] - dwm[i_node][i_dim]) / (2. * eps);
+                    assert_close(num, ddw0[i_node][j_node][i_dim + 3 * j_dim]);
+                }
+            }
+        }
+    }
+}

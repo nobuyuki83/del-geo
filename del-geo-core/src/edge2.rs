@@ -373,3 +373,312 @@ where
     let s = v.dot(&v);
     t / s.sqrt()
 }
+
+/// elastic energy of a 2D rod element made of two consecutive edges `(p0,p1)` and `(p1,p2)`
+///
+/// `w = 0.5*k01*(|p1-p0|-l01)^2 + 0.5*k12*(|p2-p1|-l12)^2 + 0.5*kb*tan(theta/2)^2`,
+/// where `theta` is the angle between the two edges (i.e., the rest shape is straight)
+///
+/// * `node2xy` - positions of the three points
+/// * `edge2len` - rest lengths `[l01, l12]`
+/// * `edge2stiff` - stretch stiffness `[k01, k12]`
+/// * `stiff_bend` - bending stiffness `kb`
+///
+/// # return
+///
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dim]` - gradient
+/// * `ddw[i_node][j_node]` - Gauss-Newton approximation of the hessian (column-major 2x2 matrix).
+///   It is always positive semi-definite, and it is exact when `w == 0`.
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_elastic_rod<T>(
+    node2xy: &[[T; 2]; 3],
+    edge2len: &[T; 2],
+    edge2stiff: &[T; 2],
+    stiff_bend: T,
+) -> (T, [[T; 2]; 3], [[[T; 4]; 3]; 3])
+where
+    T: num_traits::Float,
+{
+    use crate::mat2_col_major::{Mat2ColMajor, from_outer_product};
+    use crate::vec2::{Vec2, rotate90};
+    let zero = T::zero();
+    let one = T::one();
+    let half = one / (one + one);
+    let [p0, p1, p2] = node2xy;
+    let len01 = length(p0, p1);
+    let len12 = length(p1, p2);
+    let u01 = p1.sub(p0).scale(one / len01);
+    let u12 = p2.sub(p1).scale(one / len12);
+    // `sin(theta) / (1 + cos(theta)) == tan(theta/2)`, whose derivative is `1 / (1 + cos(theta))`
+    let dbend_dtheta = one / (one + u01.dot(&u12));
+    let bend = u01.cross(&u12) * dbend_dtheta;
+    let dbend_dp0 = rotate90(&u01).scale(dbend_dtheta / len01);
+    let dbend_dp2 = rotate90(&u12).scale(dbend_dtheta / len12);
+    let dbend_dp1 = dbend_dp0.add(&dbend_dp2).scale(-one);
+    // (stiffness, strain, derivative of the strain)
+    let terms = [
+        (
+            edge2stiff[0],
+            len01 - edge2len[0],
+            [u01.scale(-one), u01, [zero; 2]],
+        ),
+        (
+            edge2stiff[1],
+            len12 - edge2len[1],
+            [[zero; 2], u12.scale(-one), u12],
+        ),
+        (stiff_bend, bend, [dbend_dp0, dbend_dp1, dbend_dp2]),
+    ];
+    let mut w = zero;
+    let mut dw = [[zero; 2]; 3];
+    let mut ddw = [[[zero; 4]; 3]; 3];
+    for (k, t, dt) in &terms {
+        w = w + half * *k * *t * *t;
+        for i_node in 0..3 {
+            dw[i_node].add_in_place(&dt[i_node].scale(*k * *t));
+            for j_node in 0..3 {
+                let dtdt = from_outer_product(&dt[i_node], &dt[j_node]);
+                ddw[i_node][j_node].add_in_place(&dtdt.scale(*k));
+            }
+        }
+    }
+    (w, dw, ddw)
+}
+
+#[test]
+fn test_wdwddw_elastic_rod() {
+    let eps = 1.0e-5;
+    let perturb = |p: &[[f64; 2]; 3], i_node: usize, i_dim: usize, d: f64| {
+        let mut p = *p;
+        p[i_node][i_dim] += d;
+        p
+    };
+    let bent = [[0.1, 0.2], [1.2, 0.5], [1.6, 1.7]];
+    {
+        // energy value for the right angle where `tan(theta/2) == 1`
+        let p = [[0f64, 0.], [2., 0.], [2., 3.]];
+        let (w, _, _) = wdwddw_elastic_rod(&p, &[1.5, 2.0], &[3.0, 5.0], 7.0);
+        assert!((w - 0.5 * (3.0 * 0.25 + 5.0 + 7.0)).abs() < 1.0e-12);
+    }
+    // gradient, for left and right turns
+    for p in [bent, [bent[2], bent[1], bent[0]]] {
+        let energy = |p: &[[f64; 2]; 3]| wdwddw_elastic_rod(p, &[0.9, 1.4], &[3.0, 5.0], 7.0).0;
+        let (_, dw, _) = wdwddw_elastic_rod(&p, &[0.9, 1.4], &[3.0, 5.0], 7.0);
+        for i_node in 0..3 {
+            for i_dim in 0..2 {
+                let wp = energy(&perturb(&p, i_node, i_dim, eps));
+                let wm = energy(&perturb(&p, i_node, i_dim, -eps));
+                let diff_num = (wp - wm) / (2.0 * eps);
+                assert!((diff_num - dw[i_node][i_dim]).abs() < 1.0e-7);
+            }
+        }
+    }
+    // for a single energy term `0.5*k*t^2`, the Gauss-Newton hessian satisfies `2*w*ddw == dw*dw^T`
+    for (edge2stiff, stiff_bend) in [([3.0, 0.0], 0.0), ([0.0, 5.0], 0.0), ([0.0, 0.0], 7.0)] {
+        let (w, dw, ddw) = wdwddw_elastic_rod(&bent, &[0.9, 1.4], &edge2stiff, stiff_bend);
+        assert!(w > 1.0e-3);
+        for i in 0..6 {
+            for j in 0..6 {
+                let a = 2.0 * w * ddw[i / 2][j / 2][i % 2 + 2 * (j % 2)];
+                let b = dw[i / 2][i % 2] * dw[j / 2][j % 2];
+                assert!((a - b).abs() < 1.0e-10);
+            }
+        }
+    }
+    {
+        // the hessian is exact at the rest shape
+        let p = [[0.1, 0.2], [0.7, 1.0], [1.9, 2.6]]; // straight, lengths are 1 and 2
+        let grad = |p: &[[f64; 2]; 3]| wdwddw_elastic_rod(p, &[1.0, 2.0], &[3.0, 5.0], 7.0).1;
+        let (w, _, ddw) = wdwddw_elastic_rod(&p, &[1.0, 2.0], &[3.0, 5.0], 7.0);
+        assert!(w < 1.0e-20);
+        for j in 0..6 {
+            let dwp = grad(&perturb(&p, j / 2, j % 2, eps));
+            let dwm = grad(&perturb(&p, j / 2, j % 2, -eps));
+            for i in 0..6 {
+                let diff_num = (dwp[i / 2][i % 2] - dwm[i / 2][i % 2]) / (2.0 * eps);
+                let diff_ana = ddw[i / 2][j / 2][i % 2 + 2 * (j % 2)];
+                assert!((diff_num - diff_ana).abs() < 1.0e-6);
+            }
+        }
+    }
+}
+
+/// elastic energy of a linear 2D Euler-Bernoulli (i.e., Kirchhoff) beam element
+///
+/// Each node has three degrees of freedom `[ux, uy, theta]`: the displacement and
+/// the counter-clockwise rotation. The deflection is interpolated with the cubic Hermite function.
+/// The displacement and the rotation are assumed to be infinitesimal.
+/// For the large deformation without the rotation, see [`wdwddw_elastic_rod`].
+///
+/// This is a port of `dWddW_Beam2` in delfem2.
+///
+/// * `node2xy` - undeformed positions of the two points
+/// * `node2disp` - `[ux, uy, theta]` for each point
+/// * `stiff_bend` - bending stiffness `EI`
+/// * `stiff_axial` - axial stiffness `EA`
+///
+/// # return
+///
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dof]` - gradient
+/// * `ddw[i_node][j_node]` - hessian (column-major 3x3 matrix), which is constant w.r.t. `node2disp`
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_euler_bernoulli_beam<T>(
+    node2xy: &[[T; 2]; 2],
+    node2disp: &[[T; 3]; 2],
+    stiff_bend: T,
+    stiff_axial: T,
+) -> (T, [[T; 3]; 2], [[[T; 9]; 2]; 2])
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::add_in_place_scaled_outer_product;
+    use crate::vec3::Vec3;
+    let zero = T::zero();
+    let one = T::one();
+    let half = one / (one + one);
+    let twelve = T::from(12).unwrap();
+    let [p0, p1] = node2xy;
+    let len = length(p0, p1);
+    let inv_len = one / len;
+    // `(c, s)` is the direction of the edge, and `(-s, c)` is the direction of the deflection
+    let c = (p1[0] - p0[0]) * inv_len;
+    let s = (p1[1] - p0[1]) * inv_len;
+    // The energy is decoupled into three terms `0.5 * stiffness * strain^2`
+    // (stiffness, derivative of the strain)
+    let terms: [(T, [[T; 3]; 2]); 3] = [
+        // elongation
+        (stiff_axial * inv_len, [[-c, -s, zero], [c, s, zero]]),
+        // difference of the rotations (constant curvature)
+        (
+            stiff_bend * inv_len,
+            [[zero, zero, -one], [zero, zero, one]],
+        ),
+        // average of the rotations relative to the rotation of the edge (linear curvature)
+        (
+            twelve * stiff_bend * inv_len,
+            [
+                [-s * inv_len, c * inv_len, half],
+                [s * inv_len, -c * inv_len, half],
+            ],
+        ),
+    ];
+    let mut w = zero;
+    let mut dw = [[zero; 3]; 2];
+    let mut ddw = [[[zero; 9]; 2]; 2];
+    for (k, dt) in &terms {
+        let t = dt[0].dot(&node2disp[0]) + dt[1].dot(&node2disp[1]);
+        w = w + half * *k * t * t;
+        for i_node in 0..2 {
+            dw[i_node].add_in_place(&dt[i_node].scale(*k * t));
+            for j_node in 0..2 {
+                add_in_place_scaled_outer_product(
+                    &mut ddw[i_node][j_node],
+                    *k,
+                    &dt[i_node],
+                    &dt[j_node],
+                );
+            }
+        }
+    }
+    (w, dw, ddw)
+}
+
+#[test]
+fn test_wdwddw_euler_bernoulli_beam() {
+    use rand::RngExt;
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0);
+    let assert_close = |a: f64, b: f64, tol: f64| {
+        assert!((a - b).abs() < tol * (1.0 + b.abs()), "{a} {b}");
+    };
+    for _itr in 0..100 {
+        let p: [[f64; 2]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-1f64..1f64)));
+        let len = length(&p[0], &p[1]);
+        if len < 0.3 {
+            continue;
+        }
+        let [c, s] = unit_edge_vector(&p[0], &p[1]);
+        let ei = rng.random_range(0.1..1.0);
+        let ea = rng.random_range(0.1..1.0);
+        let eval = |u: &[[f64; 3]; 2]| wdwddw_euler_bernoulli_beam(&p, u, ei, ea);
+        // displacement from the axial displacement `a`, deflection `d`, and the rotation `r`
+        let to_xy = |[a, d, r]: [f64; 3]| [a * c - d * s, a * s + d * c, r];
+        {
+            // compare with the stiffness matrix in the textbook, which is used in delfem2
+            let (k1, k2, l) = (ei / len.powi(3), ea / len, len);
+            let k_lcl = [
+                [k2, 0., 0., -k2, 0., 0.],
+                [0., 12. * k1, 6. * l * k1, 0., -12. * k1, 6. * l * k1],
+                [
+                    0.,
+                    6. * l * k1,
+                    4. * l * l * k1,
+                    0.,
+                    -6. * l * k1,
+                    2. * l * l * k1,
+                ],
+                [-k2, 0., 0., k2, 0., 0.],
+                [0., -12. * k1, -6. * l * k1, 0., 12. * k1, -6. * l * k1],
+                [
+                    0.,
+                    6. * l * k1,
+                    2. * l * l * k1,
+                    0.,
+                    -6. * l * k1,
+                    4. * l * l * k1,
+                ],
+            ];
+            let rot = [[c, -s, 0.], [s, c, 0.], [0., 0., 1.]];
+            let (_, _, ddw) = eval(&[[0.; 3]; 2]);
+            for (i_node, j_node, i, j) in itertools::iproduct!(0..2, 0..2, 0..3, 0..3) {
+                let k: f64 = itertools::iproduct!(0..3, 0..3)
+                    .map(|(n, m)| rot[i][n] * k_lcl[i_node * 3 + n][j_node * 3 + m] * rot[j][m])
+                    .sum();
+                assert_close(ddw[i_node][j_node][i + 3 * j], k, 1.0e-10);
+            }
+        }
+        {
+            // gradient and hessian
+            let eps = 1.0e-4;
+            let u0: [[f64; 3]; 2] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-0.5..0.5)));
+            let (_, dw0, ddw0) = eval(&u0);
+            for (j_node, j_dof) in itertools::iproduct!(0..2, 0..3) {
+                let (mut up, mut um) = (u0, u0);
+                up[j_node][j_dof] += eps;
+                um[j_node][j_dof] -= eps;
+                let (wp, dwp, _) = eval(&up);
+                let (wm, dwm, _) = eval(&um);
+                assert_close((wp - wm) / (2. * eps), dw0[j_node][j_dof], 1.0e-6);
+                for (i_node, i_dof) in itertools::iproduct!(0..2, 0..3) {
+                    let num = (dwp[i_node][i_dof] - dwm[i_node][i_dof]) / (2. * eps);
+                    assert_close(num, ddw0[i_node][j_node][i_dof + 3 * j_dof], 1.0e-6);
+                }
+            }
+        }
+        {
+            // infinitesimal rigid motion
+            let r = 0.7;
+            let (w, _, _) = eval(&p.map(|[x, y]| [0.2 - r * y, -0.4 + r * x, r]));
+            assert_close(w, 0., 1.0e-12);
+        }
+        {
+            // cantilever pulled by the axial force `f` and the transverse force `q` at the tip
+            let (f, q) = (0.3, 0.6);
+            let tip = [
+                f * len / ea,
+                q * len.powi(3) / (3. * ei),
+                q * len.powi(2) / (2. * ei),
+            ];
+            let (w, dw, _) = eval(&[[0.; 3], to_xy(tip)]);
+            assert_close(w, 0.5 * (f * tip[0] + q * tip[1]), 1.0e-10);
+            let reaction = [to_xy([-f, -q, -q * len]), to_xy([f, q, 0.])];
+            for (i_node, i_dof) in itertools::iproduct!(0..2, 0..3) {
+                assert_close(dw[i_node][i_dof], reaction[i_node][i_dof], 1.0e-10);
+            }
+        }
+    }
+}

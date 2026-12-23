@@ -1,0 +1,256 @@
+//! methods for 2D quadrilateral.
+//! the coordinates of the points are stored in the array of array as `[[Real;2];4]`
+//! where `[xy, Xy, XY, xY]` (i.e., counter-clockwise).
+//! The parametric coordinates are in `[-1, 1]`.
+
+pub fn shapefunc<Real>(pco: &[Real; 2]) -> [Real; 4]
+where
+    Real: num_traits::Float,
+{
+    let one = Real::one();
+    let one4 = one / (one + one + one + one);
+    let [r0, r1] = *pco;
+    [
+        one4 * (one - r0) * (one - r1), // xy
+        one4 * (one + r0) * (one - r1), // Xy
+        one4 * (one + r0) * (one + r1), // XY
+        one4 * (one - r0) * (one + r1), // xY
+    ]
+}
+
+/// derivative of the shape functions w.r.t. the parametric coordinates
+pub fn dndr<Real>(pco: &[Real; 2]) -> [[Real; 2]; 4]
+where
+    Real: num_traits::Float,
+{
+    let one = Real::one();
+    let one4 = one / (one + one + one + one);
+    let [r0, r1] = *pco;
+    [
+        [-one4 * (one - r1), -one4 * (one - r0)],
+        [one4 * (one - r1), -one4 * (one + r0)],
+        [one4 * (one + r1), one4 * (one + r0)],
+        [-one4 * (one + r1), one4 * (one - r0)],
+    ]
+}
+
+/// derivative of the shape functions w.r.t. the position
+///
+/// # Return
+/// `(dndx, detjac)`
+/// * `dndx[i_node][i_dim]` - gradient of the shape functions
+/// * `detjac` - determinant of the jacobian of the parametrization
+pub fn dndx<Real>(node2xy: &[[Real; 2]; 4], pco: &[Real; 2]) -> ([[Real; 2]; 4], Real)
+where
+    Real: num_traits::Float,
+{
+    let dndr = dndr(pco);
+    let dxdr: [[Real; 2]; 2] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            (0..4).fold(Real::zero(), |sum, i_node| {
+                sum + node2xy[i_node][i] * dndr[i_node][j]
+            })
+        })
+    });
+    let detjac = dxdr[0][0] * dxdr[1][1] - dxdr[0][1] * dxdr[1][0];
+    let dndx = dndr.map(|g| {
+        [
+            (g[0] * dxdr[1][1] - g[1] * dxdr[1][0]) / detjac,
+            (g[1] * dxdr[0][0] - g[0] * dxdr[0][1]) / detjac,
+        ]
+    });
+    (dndx, detjac)
+}
+
+/// gradient of the shape functions at a quadrature point and the area of the quadrature point
+pub fn grad_shapefunc<Real>(
+    node2xy: &[[Real; 2]; 4],
+    quadrature: &[[Real; 2]],
+    ir0: usize,
+    ir1: usize,
+) -> ([[Real; 2]; 4], Real)
+where
+    Real: num_traits::Float,
+{
+    let (dndx, detjac) = dndx(node2xy, &[quadrature[ir0][0], quadrature[ir1][0]]);
+    (dndx, detjac * quadrature[ir0][1] * quadrature[ir1][1])
+}
+
+/// integrate the energy density over the element
+#[allow(clippy::type_complexity)]
+fn wdwddw_solidhyper<Real>(
+    p_ini: &[[Real; 2]; 4],
+    p_def: &[[Real; 2]; 4],
+    i_gauss_degree: usize,
+    energy_density: impl Fn(&[[Real; 2]; 2]) -> crate::eqn_solidhyper::EnergyDensity<Real, 2>,
+) -> (Real, [[Real; 2]; 4], [[[Real; 4]; 4]; 4])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    use crate::eqn_solidhyper as eqn;
+    use crate::quadrature_line::QuadratureLine;
+    let zero = Real::zero();
+    let quadrature: &[[Real; 2]] = crate::quadrature_line::Quad::<Real>::hoge(i_gauss_degree);
+    let nq = quadrature.len();
+    let mut w = zero;
+    let mut dw = [[zero; 2]; 4];
+    let mut ddw = [[[zero; 4]; 4]; 4];
+    for (ir0, ir1) in itertools::iproduct!(0..nq, 0..nq) {
+        let (dndx, detwei) = grad_shapefunc(p_ini, quadrature, ir0, ir1);
+        let f = eqn::deformation_gradient(&dndx, p_def);
+        let density = energy_density(&eqn::right_cauchy_green(&f));
+        eqn::add_wdwddw((&mut w, &mut dw, &mut ddw), &f, &dndx, &density, detwei);
+    }
+    (w, dw, ddw)
+}
+
+/// elastic energy of the 2nd order Mooney-Rivlin material with the reduced invariants
+/// in the plane strain condition
+///
+/// The energy is per unit thickness.
+/// See [`crate::eqn_solidhyper::mooney_rivlin2_reduced`] for the energy density.
+///
+/// * `p_ini` - undeformed node positions
+/// * `p_def` - deformed node positions
+/// * `c1`, `c2` - parameters of the material
+/// * `i_gauss_degree` - index of the Gaussian quadrature (`i_gauss_degree + 1` points in each axis)
+///
+/// # Return
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 2x2 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_mooney_rivlin2_reduced<Real>(
+    p_ini: &[[Real; 2]; 4],
+    p_def: &[[Real; 2]; 4],
+    c1: Real,
+    c2: Real,
+    i_gauss_degree: usize,
+) -> (Real, [[Real; 2]; 4], [[[Real; 4]; 4]; 4])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    wdwddw_solidhyper(p_ini, p_def, i_gauss_degree, |c| {
+        crate::eqn_solidhyper::mooney_rivlin2_reduced(c, c1, c2)
+    })
+}
+
+/// elastic energy to penalize the volume change in the plane strain condition
+///
+/// See [`crate::eqn_solidhyper::compression`] for the energy density.
+///
+/// * `stiff` - stiffness against the volume change
+///
+/// The other arguments and the return value are the same as [`wdwddw_mooney_rivlin2_reduced`].
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_compression<Real>(
+    p_ini: &[[Real; 2]; 4],
+    p_def: &[[Real; 2]; 4],
+    stiff: Real,
+    i_gauss_degree: usize,
+) -> (Real, [[Real; 2]; 4], [[[Real; 4]; 4]; 4])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    wdwddw_solidhyper(p_ini, p_def, i_gauss_degree, |c| {
+        crate::eqn_solidhyper::compression(c, stiff)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eqn_solidhyper::tests::{assert_close, check_wdwddw, perturb_nodes};
+
+    const SQUARE: [[f64; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+
+    #[test]
+    fn test_shapefunc() {
+        let node2xy = perturb_nodes(&SQUARE, 0.2, 0);
+        let pco = [0.3, -0.6];
+        let eps = 1.0e-5;
+        for i_node in 0..4 {
+            for (j_node, v) in shapefunc(&SQUARE[i_node]).into_iter().enumerate() {
+                assert_close(v, if i_node == j_node { 1. } else { 0. }, 1.0e-12);
+            }
+        }
+        let dndr = dndr(&pco);
+        for i_dim in 0..2 {
+            let (mut pp, mut pm) = (pco, pco);
+            pp[i_dim] += eps;
+            pm[i_dim] -= eps;
+            let (np, nm) = (shapefunc(&pp), shapefunc(&pm));
+            for i_node in 0..4 {
+                assert_close(
+                    (np[i_node] - nm[i_node]) / (2. * eps),
+                    dndr[i_node][i_dim],
+                    1.0e-8,
+                );
+            }
+        }
+        // the gradient of the position is identity
+        let (dndx, _) = dndx(&node2xy, &pco);
+        let f = crate::eqn_solidhyper::deformation_gradient(&dndx, &node2xy);
+        for (i, j) in itertools::iproduct!(0..2, 0..2) {
+            assert_close(f[i][j], if i == j { 1. } else { 0. }, 1.0e-12);
+        }
+        // the sum of the area of the quadrature points is the area
+        let area = crate::tri2::area(&node2xy[0], &node2xy[1], &node2xy[2])
+            + crate::tri2::area(&node2xy[0], &node2xy[2], &node2xy[3]);
+        let quadrature = &crate::quadrature_line::IDX2POSWEIGHT_F64[1..3];
+        let sum: f64 = itertools::iproduct!(0..2, 0..2)
+            .map(|(ir0, ir1)| grad_shapefunc(&node2xy, quadrature, ir0, ir1).1)
+            .sum();
+        assert_close(sum, area, 1.0e-12);
+    }
+
+    #[test]
+    fn test_wdwddw_solidhyper() {
+        for seed in 0..10 {
+            let p_ini = perturb_nodes(&SQUARE, 0.2, seed);
+            let p_def = perturb_nodes(&p_ini, 0.2, 100 + seed);
+            for i_gauss in 0..3 {
+                check_wdwddw(&p_def, |p| {
+                    wdwddw_mooney_rivlin2_reduced(&p_ini, p, 1.3, 0.7, i_gauss)
+                });
+                check_wdwddw(&p_def, |p| wdwddw_compression(&p_ini, p, 1.9, i_gauss));
+            }
+        }
+    }
+
+    /// uniform deformation of a distorted element followed by a rigid motion
+    #[test]
+    fn test_uniform_deformation() {
+        let p_ini = perturb_nodes(&SQUARE, 0.2, 0);
+        let area = crate::tri2::area(&p_ini[0], &p_ini[1], &p_ini[2])
+            + crate::tri2::area(&p_ini[0], &p_ini[2], &p_ini[3]);
+        let (sin, cos) = 0.7f64.sin_cos();
+        let deform = |a: f64, b: f64, k: f64| {
+            p_ini.map(|[x, y]| {
+                let (x, y) = (a * x + k * y, b * y);
+                [cos * x - sin * y + 0.3, sin * x + cos * y - 0.2]
+            })
+        };
+        // rigid
+        let p_def = deform(1., 1., 0.);
+        for (w, dw, _) in [
+            wdwddw_mooney_rivlin2_reduced(&p_ini, &p_def, 1.3, 0.7, 1),
+            wdwddw_compression(&p_ini, &p_def, 1.9, 1),
+        ] {
+            assert!(w.abs() < 1.0e-12);
+            assert!(dw.as_flattened().iter().all(|v| v.abs() < 1.0e-12));
+        }
+        // simple shear
+        let k = 0.4;
+        let (w, _, _) = wdwddw_mooney_rivlin2_reduced(&p_ini, &deform(1., 1., k), 1.3, 0.7, 1);
+        assert_close(w, area * (1.3 + 0.7) * k * k, 1.0e-12);
+        // stretch
+        let (a, b) = (1.2, 0.9);
+        let (w, _, _) = wdwddw_compression(&p_ini, &deform(a, b, 0.), 1.9, 1);
+        let i3 = a * a * b * b;
+        assert_close(w, area * 0.5 * 1.9 * (i3 - 1.) * (i3 - 1.), 1.0e-12);
+    }
+}
