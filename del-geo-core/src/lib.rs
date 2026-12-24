@@ -32,6 +32,7 @@ pub mod edge2;
 pub mod edge3;
 pub mod edge3hinge;
 pub mod eqn_solidhyper;
+pub mod frame3hinge;
 pub mod hemisphere;
 pub mod hex;
 pub mod line2;

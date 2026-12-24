@@ -558,6 +558,17 @@ pub fn squared_distance_against_point(e0: &[f64; 3], e1: &[f64; 3], p: &[f64; 3]
 // end: proximity
 // ----------------------------------------------
 
+/// elastic energy of a spring `0.5 * stiffness * (length - edge_length_ini)^2`
+/// and its 1st and 2nd derivatives
+///
+/// * `node2xyz_def` - positions of the two end points
+/// * `is_spd_projection` - if true, the negative eigenvalues of the hessian are clamped to zero.
+///   This changes the hessian only when the spring is compressed.
+///
+/// # return
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dim]` - gradient
+/// * `ddw[i_node][j_node]` - hessian (column-major 3x3 matrix)
 #[allow(clippy::type_complexity)]
 pub fn wdwddw_squared_length_difference<T>(
     node2xyz_def: &[[T; 3]; 2],
@@ -579,22 +590,21 @@ where
     let c = edge_length_ini - l;
     let dw = [v.scale(-c * stiffness / l), v.scale(c * stiffness / l)];
     let m = {
-        let mvv = crate::mat3_col_major::from_scaled_outer_product(one, &v, &v);
-        let t0 = stiffness * edge_length_ini / (l * l * l);
-        let t1 = stiffness
-            * if is_spd_projection {
-                (one - edge_length_ini / l).max(zero)
-            } else {
-                one - edge_length_ini / l
-            };
-        let t2 = crate::mat3_col_major::from_identity().scale(t1);
-        mvv.scale(t0).add(&t2)
+        // `m = stiffness * (u * u^T + t * (I - u * u^T))`, where `u` is the unit edge vector.
+        // The eigenvalue in the edge direction is always `stiffness`,
+        // so only the one in the orthogonal directions `t` can be negative (when compressed).
+        let t = one - edge_length_ini / l;
+        let t = if is_spd_projection { t.max(zero) } else { t };
+        let u = v.scale(one / l);
+        crate::mat3_col_major::from_scaled_outer_product(stiffness * (one - t), &u, &u)
+            .add(&crate::mat3_col_major::from_identity().scale(stiffness * t))
     };
     let ddw = [[m, m.scale(-one)], [m.scale(-one), m]];
     let w = half * stiffness * c * c;
     (w, dw, ddw)
 }
 
+/// elastic energy of a spring, see [`wdwddw_squared_length_difference`]
 pub fn w_squared_length_difference<T>(
     node2xyz_def: &[[T; 3]; 2],
     stiffness: T,
@@ -611,4 +621,82 @@ where
     let l = v.norm();
     let c = edge_length_ini - l;
     half * stiffness * c * c
+}
+
+#[cfg(test)]
+mod tests_squared_length_difference {
+    use super::*;
+    use crate::mat3_col_major::Mat3ColMajor;
+    use crate::vec3::Vec3;
+    use rand::SeedableRng;
+
+    const STIFFNESS: f64 = 1.7;
+
+    /// random edges with the initial lengths. The edges are compressed and stretched
+    fn samples() -> Vec<([[f64; 3]; 2], f64)> {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        let mut res = vec![];
+        while res.len() < 100 {
+            let p: [[f64; 3]; 2] = std::array::from_fn(|_| crate::vec3::sample_unit_cube(&mut rng));
+            let l = length(&p[0], &p[1]);
+            if l < 0.1 {
+                continue;
+            }
+            res.extend([0.3, 0.9, 1.0, 1.1, 2.0].map(|ratio| (p, l * ratio)));
+        }
+        res
+    }
+
+    #[test]
+    fn test_derivatives() {
+        let eps = 1.0e-5;
+        for (p, len_ini) in samples() {
+            let eval =
+                |p: &[[f64; 3]; 2]| wdwddw_squared_length_difference(p, STIFFNESS, len_ini, false);
+            let (w, dw, ddw) = eval(&p);
+            let dl = length(&p[0], &p[1]) - len_ini;
+            assert!((w - 0.5 * STIFFNESS * dl * dl).abs() < 1.0e-12);
+            assert_eq!(w, w_squared_length_difference(&p, STIFFNESS, len_ini));
+            for (j_node, j_dim) in itertools::iproduct!(0..2, 0..3) {
+                let perturbed = |eps: f64| {
+                    let mut q = p;
+                    q[j_node][j_dim] += eps;
+                    eval(&q)
+                };
+                let (wp, dwp, _) = perturbed(eps);
+                let (wm, dwm, _) = perturbed(-eps);
+                let num = (wp - wm) / (2. * eps);
+                assert!((num - dw[j_node][j_dim]).abs() < 1.0e-7);
+                for (i_node, i_dim) in itertools::iproduct!(0..2, 0..3) {
+                    let num = (dwp[i_node][i_dim] - dwm[i_node][i_dim]) / (2. * eps);
+                    let ana = ddw[i_node][j_node][i_dim + 3 * j_dim];
+                    assert!((num - ana).abs() < 1.0e-6 * (1. + ana.abs()), "{num} {ana}");
+                }
+            }
+        }
+    }
+
+    /// the eigenvectors are kept and the negative eigenvalues are clamped to zero
+    #[test]
+    fn test_spd_projection() {
+        for (p, len_ini) in samples() {
+            let (w0, dw0, ddw0) = wdwddw_squared_length_difference(&p, STIFFNESS, len_ini, false);
+            let (w1, dw1, ddw1) = wdwddw_squared_length_difference(&p, STIFFNESS, len_ini, true);
+            assert_eq!((w0, dw0), (w1, dw1));
+            let e = p[1].sub(&p[0]);
+            let lambda = STIFFNESS * (1. - len_ini / e.norm());
+            let ez = e.normalize();
+            let (ex, ey) = crate::vec3::basis_xy_from_basis_z(&ez);
+            for (ddw, lambda) in [(&ddw0, lambda), (&ddw1, lambda.max(0.))] {
+                for (axis, eigenvalue) in [(ex, lambda), (ey, lambda), (ez, STIFFNESS)] {
+                    let res = ddw[0][0].mult_vec(&axis);
+                    assert!(res.sub(&axis.scale(eigenvalue)).norm() < 1.0e-10);
+                }
+                // the energy does not change by the translation
+                assert_eq!(ddw[1][1], ddw[0][0]);
+                assert_eq!(ddw[0][1], ddw[0][0].scale(-1.));
+                assert_eq!(ddw[1][0], ddw[0][0].scale(-1.));
+            }
+        }
+    }
 }
