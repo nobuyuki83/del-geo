@@ -23,6 +23,7 @@ pub mod vec3;
 //
 pub mod barrier;
 pub mod bezier_cubic;
+pub mod bezier_cubic_with_radius;
 pub mod bezier_quadratic;
 pub mod ccd2;
 pub mod ccd3;
