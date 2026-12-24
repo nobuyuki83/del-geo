@@ -292,7 +292,7 @@ fn wdw_inverse_distance_cubic_integrated_over_wedge(x: &[f64; 3], b: f64) -> (f6
     let w = t * 2. / x[2].abs();
     let d = 1.0 / (x[2] * x[2] + a * a);
     let dwdx = 2. * (1. - x[0] / l) * c * d;
-    let dwdy = 2. * (1. - x[2] * c / l) * d;
+    let dwdy = 2. * (1. - x[1] * c / l) * d;
     let dwdz = -t / (x[2] * x[2]) + a * d / x[2].abs() - x[2].abs() * c * d / l;
     (w, [dwdx, dwdy, dwdz * signz * 2.])
 }
@@ -334,6 +334,25 @@ pub fn wdw_integral_of_inverse_distance_cubic(
         .scale(-signz * core::f64::consts::PI * 2_f64 / (z * z))
         .sub(&dwdq);
     (w, dw)
+}
+
+#[test]
+fn test_inverse_distance_cubic_gradient() {
+    let integral = |q: &[f64; 3]| {
+        wdw_integral_of_inverse_distance_cubic(&[0., 0., 0.], &[1., 0., 0.], &[0., 1., 0.], q)
+    };
+    let h = 1e-6;
+    for q in [[0.23, 0.35, 0.4], [0.65, -0.2, -0.3]] {
+        let (_, grad) = integral(&q);
+        for i in 0..3 {
+            let mut plus = q;
+            let mut minus = q;
+            plus[i] += h;
+            minus[i] -= h;
+            let fd = (integral(&plus).0 - integral(&minus).0) / (2. * h);
+            assert!((fd - grad[i]).abs() < 1e-7, "{i} {fd} {}", grad[i]);
+        }
+    }
 }
 
 #[test]
