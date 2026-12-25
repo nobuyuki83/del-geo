@@ -254,3 +254,151 @@ mod tests {
         assert_close(w, area * 0.5 * 1.9 * (i3 - 1.) * (i3 - 1.), 1.0e-12);
     }
 }
+
+// -------------------------------------------
+// linear elastic solid
+
+/// stiffness matrix of the linear elastic solid in the plane strain condition
+///
+/// This is a port of `EMat_SolidLinear2_QuadOrth_GaussInt` in delfem2, which is only for the
+/// `lx` x `ly` rectangle, i.e., `node2xy = [[0, 0], [lx, 0], [lx, ly], [0, ly]]`.
+///
+/// * `node2xy` - undeformed node positions
+/// * `lambda`, `myu` - Lamé parameters
+/// * `i_gauss_degree` - index of the Gaussian quadrature (`i_gauss_degree + 1` points in each axis)
+///
+/// # Return
+/// `ddw[i_node][j_node]` - hessian of the energy per unit thickness w.r.t. the displacement
+/// (column-major 2x2 matrix)
+pub fn ddw_solidlinear<Real>(
+    node2xy: &[[Real; 2]; 4],
+    lambda: Real,
+    myu: Real,
+    i_gauss_degree: usize,
+) -> [[[Real; 4]; 4]; 4]
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    use crate::quadrature_line::QuadratureLine;
+    let quadrature: &[[Real; 2]] = crate::quadrature_line::Quad::<Real>::hoge(i_gauss_degree);
+    let nq = quadrature.len();
+    let mut ddw = [[[Real::zero(); 4]; 4]; 4];
+    for (ir0, ir1) in itertools::iproduct!(0..nq, 0..nq) {
+        let (dndx, detwei) = grad_shapefunc(node2xy, quadrature, ir0, ir1);
+        crate::eqn_solidlinear::add_ddw(&mut ddw, &dndx, lambda, myu, detwei);
+    }
+    ddw
+}
+
+#[cfg(test)]
+mod tests_solidlinear {
+    use super::*;
+
+    #[test]
+    fn test_ddw_solidlinear() {
+        let node2xy = [[0.1, -0.2], [1.3, 0.1], [1.2, 1.1], [-0.1, 0.9]];
+        let area = crate::tri2::area(&node2xy[0], &node2xy[1], &node2xy[2])
+            + crate::tri2::area(&node2xy[0], &node2xy[2], &node2xy[3]);
+        for i_gauss_degree in 1..4 {
+            crate::eqn_solidlinear::tests::check_static(
+                &node2xy,
+                area,
+                |u, lambda, myu, rho, g| {
+                    let ddw = ddw_solidlinear(&node2xy, lambda, myu, i_gauss_degree);
+                    let force = [g.map(|g| g * rho * area * 0.25); 4];
+                    let (w, dw) = crate::eqn_solidlinear::wdw_from_ddw(&ddw, &force, u);
+                    (w, dw, ddw)
+                },
+            );
+        }
+    }
+}
+
+// -------------------------------------------
+// Poisson equation
+
+/// stiffness matrix of the Laplacian, i.e., hessian of the integral of `0.5 * |grad(value)|^2`
+///
+/// This is a port of `EMat_Poisson2_QuadOrth_GaussInt` in delfem2, which is only for the
+/// `lx` x `ly` rectangle, i.e., `node2xy = [[0, 0], [lx, 0], [lx, ly], [0, ly]]`.
+///
+/// * `node2xy` - node positions
+/// * `i_gauss_degree` - index of the Gaussian quadrature (`i_gauss_degree + 1` points in each axis).
+///   `i_gauss_degree = 1` is enough for the exact integration on a parallelogram
+///
+/// # Return
+/// `ddw[i_node][j_node]` - hessian w.r.t. the values at the nodes
+pub fn ddw_poisson<Real>(node2xy: &[[Real; 2]; 4], i_gauss_degree: usize) -> [[[Real; 1]; 4]; 4]
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    use crate::quadrature_line::QuadratureLine;
+    let quadrature: &[[Real; 2]] = crate::quadrature_line::Quad::<Real>::hoge(i_gauss_degree);
+    let nq = quadrature.len();
+    let mut ddw = [[[Real::zero(); 1]; 4]; 4];
+    for (ir0, ir1) in itertools::iproduct!(0..nq, 0..nq) {
+        let (dndx, detwei) = grad_shapefunc(node2xy, quadrature, ir0, ir1);
+        crate::eqn_poisson::add_ddw(&mut ddw, &dndx, Real::one(), detwei);
+    }
+    ddw
+}
+
+/// closed form of [`ddw_poisson`] for the `lx` x `ly` rectangle
+///
+/// This is a port of `EMat_Poission2_QuadOrth` in delfem2.
+pub fn ddw_poisson_rectangle<Real>(lx: Real, ly: Real) -> [[[Real; 1]; 4]; 4]
+where
+    Real: num_traits::Float,
+{
+    let two = Real::one() + Real::one();
+    let one6 = Real::one() / (two + two + two);
+    let (lxy, lyx) = (ly / lx, lx / ly);
+    let diagonal = [two * one6 * (lxy + lyx)];
+    let edge_x = [one6 * (lyx - two * lxy)]; // nodes share an edge parallel to the x-axis
+    let edge_y = [one6 * (lxy - two * lyx)]; // nodes share an edge parallel to the y-axis
+    let opposite = [-one6 * (lxy + lyx)];
+    [
+        [diagonal, edge_x, opposite, edge_y],
+        [edge_x, diagonal, edge_y, opposite],
+        [opposite, edge_y, diagonal, edge_x],
+        [edge_y, opposite, edge_x, diagonal],
+    ]
+}
+
+#[cfg(test)]
+mod tests_poisson {
+    use super::*;
+    use crate::eqn_poisson::tests::{ALPHA, check_poisson};
+    use crate::eqn_solidhyper::tests::assert_close;
+
+    #[test]
+    fn test_ddw_poisson() {
+        let node2xy = [[0.1, -0.2], [1.3, 0.1], [1.2, 1.1], [-0.1, 0.9]];
+        let area = crate::tri2::area(&node2xy[0], &node2xy[1], &node2xy[2])
+            + crate::tri2::area(&node2xy[0], &node2xy[2], &node2xy[3]);
+        for i_gauss_degree in 1..4 {
+            let ddw = ddw_poisson(&node2xy, i_gauss_degree).map(|r| r.map(|v| [v[0] * ALPHA]));
+            check_poisson(&node2xy, area, |u, source| {
+                let force = source * area * 0.25;
+                let ku: [f64; 4] =
+                    std::array::from_fn(|i| (0..4).map(|j| ddw[i][j][0] * u[j]).sum());
+                let w = (0..4).map(|i| (0.5 * ku[i] - force) * u[i]).sum();
+                (w, ku.map(|v| v - force), ddw)
+            });
+        }
+    }
+
+    #[test]
+    fn test_ddw_poisson_rectangle() {
+        let (lx, ly) = (1.4, 0.6);
+        let ddw0 = ddw_poisson_rectangle(lx, ly);
+        for i_gauss_degree in 1..4 {
+            let ddw1 = ddw_poisson(&[[0., 0.], [lx, 0.], [lx, ly], [0., ly]], i_gauss_degree);
+            for (i, j) in itertools::iproduct!(0..4, 0..4) {
+                assert_close(ddw0[i][j][0], ddw1[i][j][0], 1.0e-12);
+            }
+        }
+    }
+}

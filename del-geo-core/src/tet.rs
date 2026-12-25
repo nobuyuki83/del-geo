@@ -947,3 +947,604 @@ mod tests_invertible_fem {
         assert!(wdwddw_invertible_fem(&p_ini, &[[0.; 3]; 4], |s| energy(s, 0.)).is_none());
     }
 }
+
+// -------------------------------------------
+// linear elastic solid
+
+/// stiffness matrix of the linear solid and the volume
+#[allow(clippy::type_complexity)]
+fn ddw_volume_solidlinear<T>(
+    p_ini: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+) -> Option<([[[T; 9]; 4]; 4], T)>
+where
+    T: num_traits::Float,
+{
+    let [p0, p1, p2, p3] = p_ini;
+    let vol = volume(p0, p1, p2, p3);
+    let mut ddw = [[[T::zero(); 9]; 4]; 4];
+    crate::eqn_solidlinear::add_ddw(&mut ddw, &dndx(p_ini)?, lambda, myu, vol);
+    Some((ddw, vol))
+}
+
+/// potential energy of the linear elastic solid under the gravity
+///
+/// This is a port of `EMat_SolidLinear_Static_Tet` in delfem2, where the gravity is added by the
+/// caller (`MergeLinSys_SolidLinear_Static_MeshTet3D`).
+///
+/// * `p_ini` - undeformed vertex positions
+/// * `disp` - displacement of the vertices
+/// * `lambda`, `myu` - Lamé parameters
+/// * `rho` - mass density
+/// * `gravity` - gravitational acceleration
+///
+/// # Return
+/// `(w, dw, ddw)`, or `None` if the undeformed tetrahedron is degenerate
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `disp`. This is the negative of `eres` in delfem2
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `disp` (column-major 3x3 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_solidlinear<T>(
+    p_ini: &[[T; 3]; 4],
+    disp: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+    rho: T,
+    gravity: &[T; 3],
+) -> Option<(T, [[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    let (ddw, vol) = ddw_volume_solidlinear(p_ini, lambda, myu)?;
+    let force = [gravity.map(|g| g * vol * rho / T::from(4).unwrap()); 4];
+    let (w, dw) = crate::eqn_solidlinear::wdw_from_ddw(&ddw, &force, disp);
+    Some((w, dw, ddw))
+}
+
+/// Newmark-beta time integration of the linear elastic solid under the gravity
+///
+/// This is a port of `EMat_SolidLinear_NewmarkBeta_MeshTet3D` in delfem2.
+/// See [`crate::tri2::solidlinear_newmark_beta`] for the arguments and how to use the result.
+///
+/// # Return
+/// `(res, emat)`, or `None` if the undeformed tetrahedron is degenerate
+/// * `res[i_node][i_dim]` - residual force (external force - internal force - inertial force)
+/// * `emat[i_node][j_node]` - coefficient matrix (column-major 3x3 matrix)
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn solidlinear_newmark_beta<T>(
+    p_ini: &[[T; 3]; 4],
+    disp: &[[T; 3]; 4],
+    velo: &[[T; 3]; 4],
+    acc: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+    rho: T,
+    gravity: &[T; 3],
+    dt: T,
+    beta: T,
+    is_initial: bool,
+) -> Option<([[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    use crate::eqn_solidlinear as eqn;
+    let (stiff, vol) = ddw_volume_solidlinear(p_ini, lambda, myu)?;
+    let mass = eqn::consistent_mass_simplex(vol * rho);
+    let force = [gravity.map(|g| g * vol * rho / T::from(4).unwrap()); 4];
+    Some(eqn::newmark_beta(
+        &stiff, &mass, &force, disp, velo, acc, dt, beta, is_initial,
+    ))
+}
+
+/// residual and coefficient matrix of the backward Euler method with the lumped mass
+///
+/// * `stiff` - stiffness matrix
+/// * `internal_force` - elastic force when the velocity does not change in the time step
+#[allow(clippy::type_complexity)]
+fn backward_euler<T>(
+    stiff: [[[T; 9]; 4]; 4],
+    internal_force: &[[T; 3]; 4],
+    vol: T,
+    rho: T,
+    gravity: &[T; 3],
+    dt: T,
+) -> ([[T; 3]; 4], [[[T; 9]; 4]; 4])
+where
+    T: num_traits::Float,
+{
+    let node_mass = vol * rho / T::from(4).unwrap();
+    let res = internal_force
+        .map(|f| std::array::from_fn(|i_dim| (node_mass * gravity[i_dim] - f[i_dim]) / dt));
+    let mut emat = stiff;
+    for (i_node, i_dim) in itertools::iproduct!(0..4, 0..3) {
+        let v = &mut emat[i_node][i_node][i_dim * 4];
+        *v = *v + node_mass / (dt * dt);
+    }
+    (res, emat)
+}
+
+/// backward Euler time integration of the linear elastic solid under the gravity
+///
+/// This is a port of the element-wise part of `MergeLinSys_SolidLinear_BEuler_MeshTet3D` in delfem2.
+/// The mass matrix is lumped.
+///
+/// Solve `emat * dv = res` for the increment of the velocity `dv`, then update
+/// `velo += dv` and `disp += dt * velo`.
+///
+/// * `p_ini` - undeformed vertex positions
+/// * `disp`, `velo` - displacement and velocity of the vertices at the previous time step
+/// * `lambda`, `myu` - Lamé parameters
+/// * `rho` - mass density
+/// * `gravity` - gravitational acceleration
+/// * `dt` - time step
+///
+/// # Return
+/// `(res, emat)`, or `None` if the undeformed tetrahedron is degenerate
+/// * `res[i_node][i_dim]` - `(f - K * (disp + dt * velo)) / dt` where `f` is the gravity force
+/// * `emat[i_node][j_node]` - `M / dt^2 + K` (column-major 3x3 matrix)
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn solidlinear_backward_euler<T>(
+    p_ini: &[[T; 3]; 4],
+    disp: &[[T; 3]; 4],
+    velo: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+    rho: T,
+    gravity: &[T; 3],
+    dt: T,
+) -> Option<([[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    let (stiff, vol) = ddw_volume_solidlinear(p_ini, lambda, myu)?;
+    let disp = std::array::from_fn(|i| std::array::from_fn(|k| disp[i][k] + dt * velo[i][k]));
+    let internal_force = crate::eqn_solidlinear::mult_vec(&stiff, &disp);
+    Some(backward_euler(
+        stiff,
+        &internal_force,
+        vol,
+        rho,
+        gravity,
+        dt,
+    ))
+}
+
+/// backward Euler time integration of the linear elastic solid with the stiffness warping
+/// under the gravity
+///
+/// This is a port of the element-wise part of `MergeLinSys_SolidStiffwarp_BEuler_MeshTet3D` in delfem2.
+/// The internal force of the `i`-th vertex is computed in the frame rotated by `node2rot[i]`, i.e.,
+/// `sum_j R_i * K_ij * (R_i^T * x_j - X_j)` where `X` and `x` are undeformed and deformed positions.
+///
+/// See [`solidlinear_backward_euler`] for the other arguments and how to use the result.
+///
+/// * `node2rot` - rotation of the vertices (column-major 3x3 matrix, while it is row-major in delfem2)
+///
+/// # Return
+/// `(res, emat)`, or `None` if the undeformed tetrahedron is degenerate
+/// * `res[i_node][i_dim]` - `(external force - internal force) / dt`
+/// * `emat[i_node][j_node]` - `M / dt^2 + R_i * K_ij * R_i^T` (column-major 3x3 matrix).
+///   This is not symmetric if the rotations of the vertices are different.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn solidstiffwarp_backward_euler<T>(
+    p_ini: &[[T; 3]; 4],
+    disp: &[[T; 3]; 4],
+    velo: &[[T; 3]; 4],
+    node2rot: &[[T; 9]; 4],
+    lambda: T,
+    myu: T,
+    rho: T,
+    gravity: &[T; 3],
+    dt: T,
+) -> Option<([[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::{mult_mat_col_major, mult_vec, transpose};
+    let (mut stiff, vol) = ddw_volume_solidlinear(p_ini, lambda, myu)?;
+    let mut internal_force = [[T::zero(); 3]; 4];
+    for (i_node, j_node) in itertools::iproduct!(0..4, 0..4) {
+        let rot = &node2rot[i_node];
+        let k = mult_mat_col_major(
+            &mult_mat_col_major(rot, &stiff[i_node][j_node]),
+            &transpose(rot),
+        );
+        let p_rot = mult_vec(rot, &p_ini[j_node]);
+        let u: [T; 3] = std::array::from_fn(|i| {
+            p_ini[j_node][i] + disp[j_node][i] + dt * velo[j_node][i] - p_rot[i]
+        });
+        crate::vec3::add_in_place(&mut internal_force[i_node], &mult_vec(&k, &u));
+        stiff[i_node][j_node] = k;
+    }
+    Some(backward_euler(
+        stiff,
+        &internal_force,
+        vol,
+        rho,
+        gravity,
+        dt,
+    ))
+}
+
+#[cfg(test)]
+mod tests_solidlinear {
+    use super::*;
+    use crate::eqn_solidlinear::tests::{check_newmark_beta, check_static};
+
+    const P_INI: [[f64; 3]; 4] = [
+        [0.1, -0.2, 0.1],
+        [1.3, 0.1, -0.1],
+        [0.4, 0.9, 0.2],
+        [0.3, 0.2, 1.1],
+    ];
+
+    #[test]
+    fn test_wdwddw_solidlinear() {
+        let vol = volume(&P_INI[0], &P_INI[1], &P_INI[2], &P_INI[3]);
+        check_static(&P_INI, vol, |u, lambda, myu, rho, g| {
+            wdwddw_solidlinear(&P_INI, u, lambda, myu, rho, g).unwrap()
+        });
+        let p_flat = P_INI.map(|p| [p[0], p[1], 0.]);
+        assert!(wdwddw_solidlinear(&p_flat, &P_INI, 1.3, 0.7, 1., &[0.; 3]).is_none());
+    }
+
+    #[test]
+    fn test_solidlinear_newmark_beta() {
+        let vol = volume(&P_INI[0], &P_INI[1], &P_INI[2], &P_INI[3]);
+        check_newmark_beta(
+            vol,
+            |u, rho, g| wdwddw_solidlinear(&P_INI, u, 1.3, 0.7, rho, g).unwrap().1,
+            |u, v, a, rho, g, dt, beta, is_initial| {
+                solidlinear_newmark_beta(&P_INI, u, v, a, 1.3, 0.7, rho, g, dt, beta, is_initial)
+                    .unwrap()
+            },
+        );
+    }
+
+    #[test]
+    fn test_backward_euler() {
+        use crate::eqn_solidhyper::tests::{assert_close, perturb_nodes};
+        use crate::vec3::to_mat3_from_axisangle_vec;
+        let (lambda, myu, rho, dt, g) = (1.3, 0.7, 1.9, 0.3, [0.3, -0.5, 0.8]);
+        let vol = volume(&P_INI[0], &P_INI[1], &P_INI[2], &P_INI[3]);
+        let zero = [[0.; 3]; 4];
+        let identity = to_mat3_from_axisangle_vec(&[0.; 3]);
+        let linear = |u: &[[f64; 3]; 4], v: &[[f64; 3]; 4]| {
+            solidlinear_backward_euler(&P_INI, u, v, lambda, myu, rho, &g, dt).unwrap()
+        };
+        let warp = |u: &[[f64; 3]; 4], v: &[[f64; 3]; 4], r: &[[f64; 9]; 4]| {
+            solidstiffwarp_backward_euler(&P_INI, u, v, r, lambda, myu, rho, &g, dt).unwrap()
+        };
+        for seed in 0..5 {
+            let disp = perturb_nodes(&zero, 0.5, 3 * seed);
+            let velo = perturb_nodes(&zero, 0.5, 3 * seed + 1);
+            let dv = perturb_nodes(&zero, 0.5, 3 * seed + 2);
+            let velo1 = std::array::from_fn(|i| crate::vec3::add(&velo[i], &dv[i]));
+            let rots =
+                perturb_nodes(&zero, 1.0, 100 + seed).map(|a| to_mat3_from_axisangle_vec(&a));
+            // `emat * dv` is the change of the elastic and the inertial forces
+            for ((res0, emat), (res1, _)) in [
+                (linear(&disp, &velo), linear(&disp, &velo1)),
+                (warp(&disp, &velo, &rots), warp(&disp, &velo1, &rots)),
+            ] {
+                let a = crate::eqn_solidlinear::mult_vec(&emat, &dv);
+                for (i, k) in itertools::iproduct!(0..4, 0..3) {
+                    let inertia = 0.25 * rho * vol * dv[i][k] / (dt * dt);
+                    assert_close(res0[i][k] - res1[i][k] + inertia, a[i][k], 1.0e-10);
+                }
+            }
+            // no warping without rotation
+            let (res0, emat0) = linear(&disp, &velo);
+            let (res1, emat1) = warp(&disp, &velo, &[identity; 4]);
+            for (a, b) in res0.as_flattened().iter().zip(res1.as_flattened()) {
+                assert_close(*a, *b, 1.0e-10);
+            }
+            let (emat0, emat1) = (emat0.as_flattened(), emat1.as_flattened());
+            for (a, b) in emat0.as_flattened().iter().zip(emat1.as_flattened()) {
+                assert_close(*a, *b, 1.0e-10);
+            }
+            // no elastic force for the finite rigid motion
+            let rot = rots[0];
+            let disp = P_INI.map(|p| {
+                let q = crate::mat3_col_major::mult_vec(&rot, &p);
+                crate::vec3::add(&crate::vec3::sub(&q, &p), &[0.1, 0.2, 0.3])
+            });
+            let (res, _) = warp(&disp, &zero, &[rot; 4]);
+            for (i, k) in itertools::iproduct!(0..4, 0..3) {
+                assert_close(res[i][k], 0.25 * rho * vol * g[k] / dt, 1.0e-10);
+            }
+        }
+    }
+}
+
+// -------------------------------------------
+// Poisson and diffusion equations
+
+/// energy of the Poisson equation `-alpha * laplacian(value) = source`
+///
+/// This is a port of `EMat_Poisson_Tet3D` in delfem2.
+///
+/// * `node2xyz` - vertex positions
+/// * `value` - values at the vertices
+/// * `alpha` - diffusion coefficient
+/// * `source` - source per unit volume
+///
+/// # Return
+/// `(w, dw, ddw)`, or `None` if the tetrahedron is degenerate
+/// * `w` - integral of `0.5 * alpha * |grad(value)|^2 - source * value`
+/// * `dw[i_node]` - gradient w.r.t. `value`. This is the negative of `eres` in delfem2
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `value`
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_poisson<T>(
+    node2xyz: &[[T; 3]; 4],
+    value: &[T; 4],
+    alpha: T,
+    source: T,
+) -> Option<(T, [T; 4], [[[T; 1]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    let [p0, p1, p2, p3] = node2xyz;
+    let vol = volume(p0, p1, p2, p3);
+    let dndx = dndx(node2xyz)?;
+    Some(crate::eqn_poisson::wdwddw_simplex(
+        &dndx, vol, value, alpha, source,
+    ))
+}
+
+/// Newmark time integration of the diffusion equation
+/// `rho * d value / dt - alpha * laplacian(value) = source`
+///
+/// This is a port of `EMat_Diffusion_Newmark_Tet3D` in delfem2.
+/// See [`crate::tri2::diffusion_newmark`] for the arguments and how to use the result.
+///
+/// # Return
+/// `(res, emat)`, or `None` if the tetrahedron is degenerate
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn diffusion_newmark<T>(
+    node2xyz: &[[T; 3]; 4],
+    value: &[T; 4],
+    velo: &[T; 4],
+    alpha: T,
+    rho: T,
+    source: T,
+    dt: T,
+    gamma: T,
+) -> Option<([T; 4], [[[T; 1]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    let [p0, p1, p2, p3] = node2xyz;
+    let vol = volume(p0, p1, p2, p3);
+    let dndx = dndx(node2xyz)?;
+    Some(crate::eqn_poisson::diffusion_newmark_simplex(
+        &dndx, vol, value, velo, alpha, rho, source, dt, gamma,
+    ))
+}
+
+#[cfg(test)]
+mod tests_poisson {
+    use super::*;
+    use crate::eqn_poisson::tests::{ALPHA, RHO, check_diffusion_newmark, check_poisson};
+
+    const P: [[f64; 3]; 4] = [
+        [0.1, -0.2, 0.1],
+        [1.3, 0.1, -0.1],
+        [0.4, 0.9, 0.2],
+        [0.3, 0.2, 1.1],
+    ];
+
+    #[test]
+    fn test_wdwddw_poisson() {
+        check_poisson(&P, volume(&P[0], &P[1], &P[2], &P[3]), |u, source| {
+            wdwddw_poisson(&P, u, ALPHA, source).unwrap()
+        });
+    }
+
+    #[test]
+    fn test_diffusion_newmark() {
+        check_diffusion_newmark(
+            volume(&P[0], &P[1], &P[2], &P[3]),
+            |u, source| wdwddw_poisson(&P, u, ALPHA, source).unwrap().1,
+            |u, v, source, dt, gamma| {
+                diffusion_newmark(&P, u, v, ALPHA, RHO, source, dt, gamma).unwrap()
+            },
+        );
+    }
+}
+
+// -------------------------------------------
+// Stokes equation
+
+/// static Stokes equation for the P1-P1 element with the pressure stabilization
+///
+/// This is a port of `MakeMat_Stokes3D_Static_P1` in delfem2.
+/// `MakeMat_Stokes3D_Static_P1P1` gives the same values separated for the velocity and the pressure.
+/// See [`crate::tri2::stokes_static`] for the arguments, where the degrees of freedom of a node are
+/// `[u_x, u_y, u_z, p]`.
+///
+/// # Return
+/// `(res, emat)`, or `None` if the tetrahedron is degenerate
+/// * `res[i_node][i_dof]` - residual
+/// * `emat[i_node][j_node]` - coefficient matrix (column-major 4x4 matrix)
+#[allow(clippy::type_complexity)]
+pub fn stokes_static<T>(
+    node2xyz: &[[T; 3]; 4],
+    velo_press: &[[T; 4]; 4],
+    alpha: T,
+    force: &[T; 3],
+) -> Option<([[T; 4]; 4], [[[T; 16]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    let [p0, p1, p2, p3] = node2xyz;
+    let vol = volume(p0, p1, p2, p3);
+    let dndx = dndx(node2xyz)?;
+    Some(crate::eqn_stokes::static_simplex(
+        &dndx, vol, velo_press, alpha, force,
+    ))
+}
+
+/// Newmark time integration of the Stokes equation for the P1-P1 element with the pressure stabilization
+///
+/// This is a port of `MakeMat_Stokes3D_Dynamic_P1` in delfem2.
+/// `MakeMat_Stokes3D_Dynamic_Newmark_P1P1` gives the same values separated for the velocity and the pressure.
+/// See [`crate::tri2::stokes_newmark`] for the arguments and how to use the result, where
+/// the degrees of freedom of a node are `[u_x, u_y, u_z, p]`.
+///
+/// # Return
+/// `(res, emat)`, or `None` if the tetrahedron is degenerate
+/// * `res[i_node][i_dof]` - residual
+/// * `emat[i_node][j_node]` - coefficient matrix (column-major 4x4 matrix)
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn stokes_newmark<T>(
+    node2xyz: &[[T; 3]; 4],
+    velo_press: &[[T; 4]; 4],
+    acc_apress: &[[T; 4]; 4],
+    alpha: T,
+    rho: T,
+    force: &[T; 3],
+    dt: T,
+    gamma: T,
+) -> Option<([[T; 4]; 4], [[[T; 16]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    let [p0, p1, p2, p3] = node2xyz;
+    let vol = volume(p0, p1, p2, p3);
+    let dndx = dndx(node2xyz)?;
+    Some(crate::eqn_stokes::newmark_simplex(
+        &dndx, vol, velo_press, acc_apress, alpha, rho, force, dt, gamma,
+    ))
+}
+
+#[cfg(test)]
+mod tests_stokes {
+    use super::*;
+    use crate::eqn_stokes::tests::{ALPHA, RHO, check_newmark, check_static};
+
+    const P: [[f64; 3]; 4] = [
+        [0.1, -0.2, 0.1],
+        [1.3, 0.1, -0.1],
+        [0.4, 0.9, 0.2],
+        [0.3, 0.2, 1.1],
+    ];
+
+    #[test]
+    fn test_stokes_static() {
+        check_static(&P, volume(&P[0], &P[1], &P[2], &P[3]), |x, force| {
+            stokes_static(&P, x, ALPHA, force).unwrap()
+        });
+    }
+
+    #[test]
+    fn test_stokes_newmark() {
+        check_newmark(
+            volume(&P[0], &P[1], &P[2], &P[3]),
+            |x, force| stokes_static(&P, x, ALPHA, force).unwrap().0,
+            |x, a, force, dt, gamma| {
+                stokes_newmark(&P, x, a, ALPHA, RHO, force, dt, gamma).unwrap()
+            },
+        );
+    }
+}
+
+// -------------------------------------------
+// Navier-Stokes equation
+
+/// stabilization parameter of the Navier-Stokes equation
+fn navierstokes_tau<T>(dndx: &[[T; 3]; 4], velo: &[T; 3], myu: T, dt: T) -> T
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::{dot, norm};
+    let zero = T::zero();
+    let two = T::one() + T::one();
+    let four = two * two;
+    let tiny = T::from(1.0e-10).unwrap();
+    let inverse = |v: T| if v.abs() > tiny { T::one() / v } else { zero };
+    let norm = norm(velo);
+    // element length in the direction of the flow
+    let h = two * norm * inverse(dndx.iter().fold(zero, |sum, g| sum + dot(g, velo).abs()));
+    let inv1 = inverse(h / two * inverse(norm)); // advection
+    let inv2 = inverse(dt / two); // inertia
+    let inv3 = inverse(h * h / (four * myu)); // viscosity
+    T::one() / (inv1 * inv1 + inv2 * inv2 + inv3 * inv3).sqrt() / four
+}
+
+/// Newmark time integration of the Navier-Stokes equation for the P1-P1 element
+/// with the SUPG and PSPG stabilizations
+///
+/// This is a port of `MakeMat_NavierStokes3D_Dynamic_P1` in delfem2.
+/// `MakeMat_NavierStokes3D_Dynamic_Newmark_P1P1` gives the same values separated for the velocity and
+/// the pressure.
+/// See [`crate::tri2::navierstokes_newmark`] for the arguments and how to use the result, where
+/// the degrees of freedom of a node are `[u_x, u_y, u_z, p]`.
+/// The formula of the stabilization parameter is different from the one for the triangle.
+/// See [`crate::eqn_navierstokes`] for the corrections of the stabilization terms from delfem2.
+///
+/// # Return
+/// `(res, emat)`, or `None` if the tetrahedron is degenerate
+/// * `res[i_node][i_dof]` - residual
+/// * `emat[i_node][j_node]` - coefficient matrix (column-major 4x4 matrix), which is not symmetric
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn navierstokes_newmark<T>(
+    node2xyz: &[[T; 3]; 4],
+    velo_press: &[[T; 4]; 4],
+    acc_apress: &[[T; 4]; 4],
+    myu: T,
+    rho: T,
+    gravity: &[T; 3],
+    dt: T,
+    gamma: T,
+) -> Option<([[T; 4]; 4], [[[T; 16]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    use crate::eqn_navierstokes as eqn;
+    let [p0, p1, p2, p3] = node2xyz;
+    let vol = volume(p0, p1, p2, p3);
+    let dndx = dndx(node2xyz)?;
+    let velo: [T; 3] = eqn::average_velocity(velo_press);
+    let tau = navierstokes_tau(&dndx, &velo, myu, dt);
+    Some(eqn::newmark_simplex(
+        &dndx, vol, velo_press, acc_apress, myu, rho, gravity, dt, gamma, tau,
+    ))
+}
+
+#[cfg(test)]
+mod tests_navierstokes {
+    use super::*;
+    use crate::eqn_navierstokes::tests::{MYU, RHO, check_newmark};
+
+    const P: [[f64; 3]; 4] = [
+        [0.1, -0.2, 0.1],
+        [1.3, 0.1, -0.1],
+        [0.4, 0.9, 0.2],
+        [0.3, 0.2, 1.1],
+    ];
+
+    #[test]
+    fn test_navierstokes_newmark() {
+        check_newmark(
+            &P,
+            volume(&P[0], &P[1], &P[2], &P[3]),
+            |x, a, g, dt, gamma| navierstokes_newmark(&P, x, a, MYU, RHO, g, dt, gamma).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_navierstokes_tau() {
+        use crate::eqn_solidhyper::tests::assert_close;
+        let dndx = dndx(&P).unwrap();
+        // the time step is dominant without the flow
+        assert_close(
+            navierstokes_tau(&dndx, &[0.; 3], 1.3, 0.3),
+            0.3 / 8.,
+            1.0e-12,
+        );
+        // the advection is dominant for the fast flow without the viscosity
+        let tau = |s: f64| navierstokes_tau(&dndx, &[0.3 * s, 0.2 * s, -0.1 * s], 0., 0.3);
+        assert_close(tau(1.0e6) * 2., tau(0.5e6), 1.0e-6);
+    }
+}

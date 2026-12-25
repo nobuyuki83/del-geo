@@ -1090,3 +1090,71 @@ mod tests_solidhyper {
         assert_close(w, vol * 0.5 * 1.9 * (i3 - 1.) * (i3 - 1.), 1.0e-12);
     }
 }
+
+// -------------------------------------------
+// linear elastic solid
+
+/// potential energy of the linear elastic solid under the gravity
+///
+/// This is a port of `elemMatRes_LinearSolidGravity3_Static_Q1` in delfem2,
+/// where `i_gauss_degree` is fixed to 2.
+///
+/// * `p_ini` - undeformed node positions
+/// * `disp` - displacement of the nodes
+/// * `lambda`, `myu` - Lamé parameters
+/// * `rho` - mass density
+/// * `gravity` - gravitational acceleration
+/// * `i_gauss_degree` - index of the Gaussian quadrature (`i_gauss_degree + 1` points in each axis)
+///
+/// # Return
+/// `(w, dw, ddw)`
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `disp`. This is the negative of `eres` in delfem2
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `disp` (column-major 3x3 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_solidlinear<Real>(
+    p_ini: &[[Real; 3]; 8],
+    disp: &[[Real; 3]; 8],
+    lambda: Real,
+    myu: Real,
+    rho: Real,
+    gravity: &[Real; 3],
+    i_gauss_degree: usize,
+) -> (Real, [[Real; 3]; 8], [[[Real; 9]; 8]; 8])
+where
+    Real: num_traits::Float + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    use crate::quadrature_line::QuadratureLine;
+    let zero = Real::zero();
+    let quadrature: &[[Real; 2]] = crate::quadrature_line::Quad::<Real>::hoge(i_gauss_degree);
+    let mut force = [[zero; 3]; 8];
+    let mut ddw = [[[zero; 9]; 8]; 8];
+    for (q0, q1, q2) in itertools::iproduct!(quadrature, quadrature, quadrature) {
+        let (an, dndx, detjac) = dndx(p_ini, q0[0], q1[0], q2[0]);
+        let detwei = detjac * q0[1] * q1[1] * q2[1];
+        crate::eqn_solidlinear::add_ddw(&mut ddw, &dndx, lambda, myu, detwei);
+        for (i_node, i_dim) in itertools::iproduct!(0..8, 0..3) {
+            force[i_node][i_dim] =
+                force[i_node][i_dim] + detwei * rho * gravity[i_dim] * an[i_node];
+        }
+    }
+    let (w, dw) = crate::eqn_solidlinear::wdw_from_ddw(&ddw, &force, disp);
+    (w, dw, ddw)
+}
+
+#[cfg(test)]
+mod tests_solidlinear {
+    use super::*;
+
+    #[test]
+    fn test_wdwddw_solidlinear() {
+        let p_ini = crate::eqn_solidhyper::tests::perturb_nodes(&HEX_SIGN, 0.1, 0);
+        let [p0, p1, p2, p3, p4, p5, p6, p7] = &p_ini;
+        let vol = volume(p0, p1, p2, p3, p4, p5, p6, p7, 1);
+        for i_gauss_degree in 1..3 {
+            crate::eqn_solidlinear::tests::check_static(&p_ini, vol, |u, lambda, myu, rho, g| {
+                wdwddw_solidlinear(&p_ini, u, lambda, myu, rho, g, i_gauss_degree)
+            });
+        }
+    }
+}
