@@ -1,169 +1,116 @@
-//! DKT (Discrete Kirchhoff Triangle) plate bending element on a flat triangle.
+//! DKT (Discrete Kirchhoff Triangle) bending element for a 3D shell under large deformation.
 //!
-//! Each node has three degrees of freedom `[w, rx, ry]`: the displacement in the z-direction and
-//! the rotations around the x- and y-axes. This is the same as [`crate::tri3_mitc`].
-//! The transverse shear strain is assumed to be zero, so this is for a thin plate.
-//!
-//! This is a port of `fem_dkt.cpp` in delfem2.
-//!
-//! # Reference
-//! Batoz, J.L., Bathe, K.J. & Ho, L.W. (1980). "A study of three-node triangular plate bending
-//! elements" International Journal for Numerical Methods in Engineering 15, 1771-1812.
+//! Each node has a position and a director. The transverse shear strain is assumed to be zero,
+//! so this is for a thin shell. The element for a flat plate under small deformation is
+//! [`crate::tri2_dkt`]. The in-plane deformation is not included (see [`crate::tri3_cst`]).
 
-/// derivative of the curvature w.r.t. the degrees of freedom
+/// bending energy of a shell under large deformation and its 1st and 2nd derivatives
 ///
-/// The curvature is `(d(ry)/dx, -d(rx)/dy, d(ry)/dy - d(rx)/dx)`,
-/// i.e., `-(ddw/dxdx, ddw/dydy, 2 * ddw/dxdy)`.
+/// Each node has a position `x` and a director `d`, which is a unit vector fixed to the material
+/// line normal to the undeformed mid-surface. The DKT element for the small deformation
+/// ([`crate::tri2_dkt::wdwddw_plate_bending`]) is evaluated with the nodal rotations measured from the triangle
+/// `(rx, ry) = (-d * f1, d * f0)`, where `f0` and `f1` are the columns of the 3x2 deformation gradient
+/// of the triangle, i.e., the tangent vectors. The rotations are relative to the undeformed state.
 ///
-/// * `p` - undeformed xy positions
-/// * `l1`, `l2` - barycentric coordinates for `p[1]` and `p[2]` where the curvature is evaluated
+/// The energy is invariant under the rigid motion, and is the same as [`crate::tri2_dkt::wdwddw_plate_bending`] in the
+/// limit of the small deformation. The rotation can be large, while the strain and the angle
+/// between the director and the normal of the triangle should be small.
 ///
-/// # return
-/// `b[i_curvature][i_node][i_dof]`
-pub fn dcurvature<T>(p: &[[T; 2]; 3], l1: T, l2: T) -> [[[T; 3]; 3]; 3]
-where
-    T: num_traits::Float,
-{
-    let one = T::one();
-    let two = one + one;
-    let three = two + one;
-    let six = three + three;
-    let l0 = one - l1 - l2;
-    // coefficients for the edge opposite to each vertex
-    let mut c = [[T::zero(); 3]; 4];
-    for i in 0..3 {
-        let [x, y] = crate::vec2::sub(&p[(i + 2) % 3], &p[(i + 1) % 3]);
-        let invsqlen = one / (x * x + y * y);
-        c[0][i] = -six * x * invsqlen;
-        c[1][i] = three * x * y * invsqlen;
-        c[2][i] = three * y * y * invsqlen;
-        c[3][i] = -six * y * invsqlen;
-    }
-    let [p_, q, r, t] = c;
-    let h: [[[T; 3]; 3]; 4] = [
-        // derivative of `rx` w.r.t. `l1`
-        [
-            [
-                -(l1 - l0) * t[2] + l2 * t[1],
-                -one + (l1 - l0) * r[2] + l2 * r[1],
-                -(l1 - l0) * q[2] - l2 * q[1],
-            ],
-            [
-                (l1 - l0) * t[2] + l2 * t[0],
-                one + (l1 - l0) * r[2] - l2 * r[0],
-                -(l1 - l0) * q[2] + l2 * q[0],
-            ],
-            [-l2 * (t[0] + t[1]), -l2 * (r[0] - r[1]), l2 * (q[0] - q[1])],
-        ],
-        // derivative of `rx` w.r.t. `l2`
-        [
-            [
-                (l2 - l0) * t[1] - l1 * t[2],
-                -one + l1 * r[2] + (l2 - l0) * r[1],
-                -l1 * q[2] - (l2 - l0) * q[1],
-            ],
-            [l1 * (t[0] + t[2]), -l1 * (r[0] - r[2]), l1 * (q[0] - q[2])],
-            [
-                -l1 * t[0] - (l2 - l0) * t[1],
-                one - l1 * r[0] + (l2 - l0) * r[1],
-                l1 * q[0] - (l2 - l0) * q[1],
-            ],
-        ],
-        // derivative of `ry` w.r.t. `l1`
-        [
-            [
-                (l1 - l0) * p_[2] - l2 * p_[1],
-                -(l1 - l0) * q[2] - l2 * q[1],
-                two - six * l0 - (l1 - l0) * r[2] - l2 * r[1],
-            ],
-            [
-                -(l1 - l0) * p_[2] - l2 * p_[0],
-                -(l1 - l0) * q[2] + l2 * q[0],
-                -two + six * l1 - (l1 - l0) * r[2] + l2 * r[0],
-            ],
-            [l2 * (p_[0] + p_[1]), l2 * (q[0] - q[1]), l2 * (r[0] - r[1])],
-        ],
-        // derivative of `ry` w.r.t. `l2`
-        [
-            [
-                -(l2 - l0) * p_[1] + l1 * p_[2],
-                -l1 * q[2] - (l2 - l0) * q[1],
-                two - six * l0 - l1 * r[2] - (l2 - l0) * r[1],
-            ],
-            [
-                -l1 * (p_[0] + p_[2]),
-                l1 * (q[0] - q[2]),
-                l1 * (r[0] - r[2]),
-            ],
-            [
-                l1 * p_[0] + (l2 - l0) * p_[1],
-                l1 * q[0] - (l2 - l0) * q[1],
-                -two + six * l2 + l1 * r[0] - (l2 - l0) * r[1],
-            ],
-        ],
-    ];
-    let ([dldx, dldy], _) = crate::tri2::dldx(&p[0], &p[1], &p[2]);
-    let mut b = [[[T::zero(); 3]; 3]; 3];
-    for (i, k) in itertools::iproduct!(0..3, 0..3) {
-        // `h[0]` and `h[1]` are for `rx`, while the in-plane displacement in y is `-z * rx`
-        b[0][i][k] = dldx[1] * h[2][i][k] + dldx[2] * h[3][i][k];
-        b[1][i][k] = -dldy[1] * h[0][i][k] - dldy[2] * h[1][i][k];
-        b[2][i][k] = dldy[1] * h[2][i][k] + dldy[2] * h[3][i][k]
-            - dldx[1] * h[0][i][k]
-            - dldx[2] * h[1][i][k];
-    }
-    b
-}
-
-/// elastic energy of the plate bending and its 1st and 2nd derivatives
-///
-/// * `p` - undeformed xy positions (counter-clockwise)
-/// * `u` - `[w, rx, ry]` for each node: z displacement and xy-axis rotation
-/// * `thick` - thickness of the plate
+/// * `p_ini`, `d_ini` - undeformed 3D positions and directors. The shell can be curved
+/// * `p_def`, `d_def` - deformed 3D positions and directors
+/// * `thick` - thickness of the shell
 /// * `young` - Young's modulus
 /// * `poisson` - Poisson's ratio (plane stress is assumed)
+/// * `is_spd_projection` - if `true`, the derivative of the moment arm is ignored in the hessian
+///   (i.e., Gauss-Newton approximation) to make it positive semi-definite
 ///
 /// # return
-/// `(w, dw, ddw)`
-/// * `dw[i_node][i_dof]` - gradient. The residual in delfem2 is `-dw`.
-/// * `ddw[i_node][j_node]` - hessian (column-major 3x3 matrix), which is constant w.r.t. `u`
-#[allow(clippy::type_complexity)]
-pub fn wdwddw_plate_bending<T>(
-    p: &[[T; 2]; 3],
-    u: &[[T; 3]; 3],
+/// `(w, dw, ddw)`: energy, gradient and hessian (column-major 6x6 matrix) w.r.t. `[x, omega]`,
+/// where `omega` is the axis-angle vector which rotates the director as `R(omega) * d_def`.
+/// The derivatives are evaluated at `omega = 0`.
+/// The rotation around the director does not change the energy.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn wdwddw_shell_bending<T>(
+    p_ini: &[[T; 3]; 3],
+    d_ini: &[[T; 3]; 3],
+    p_def: &[[T; 3]; 3],
+    d_def: &[[T; 3]; 3],
     thick: T,
     young: T,
     poisson: T,
-) -> (T, [[T; 3]; 3], [[[T; 9]; 3]; 3])
+    is_spd_projection: bool,
+) -> (T, [[T; 6]; 3], [[[T; 36]; 3]; 3])
 where
     T: num_traits::Float,
 {
+    use crate::vec3::Vec3;
     let zero = T::zero();
-    let one = T::one();
-    let two = one + one;
-    let three = two + one;
-    let half = one / two;
-    let twelve = three * (three + one);
-    let area = crate::tri2::area(&p[0], &p[1], &p[2]);
-    let stiff = young * thick * thick * thick / (twelve * (one - poisson * poisson));
-    let d = [
-        [one, poisson, zero],
-        [poisson, one, zero],
-        [zero, zero, (one - poisson) * half],
-    ];
-    let mut w = zero;
-    let mut dw = [[zero; 3]; 3];
-    let mut ddw = [[[zero; 9]; 3]; 3];
-    // The curvature is linear, so the integration at the middle of the edges is exact
-    for (l1, l2) in [(half, half), (zero, half), (half, zero)] {
-        let b = dcurvature(p, l1, l2);
-        crate::tri3_mitc::add_quadratic_energy(
-            (&mut w, &mut dw, &mut ddw),
-            area / three * stiff,
-            &d,
-            &b,
-            u,
-        );
+    let half = T::one() / (T::one() + T::one());
+    let (basis, p2_ini) = crate::tri3_cst::to_local(p_ini);
+    let (dndx, _) = crate::tri3_cst::dndx_area(&p2_ini);
+    let f = crate::tri3_cst::deformation_gradient(&dndx, p_def);
+    // `[rx, ry]` is `sign * (d * f[i_col])`
+    let dof2sign_col = [(-T::one(), 1), (T::one(), 0)];
+    let u: [[T; 3]; 3] = std::array::from_fn(|i_node| {
+        let [rx, ry] = dof2sign_col.map(|(sign, i_col)| {
+            sign * (d_def[i_node].dot(&f[i_col]) - d_ini[i_node].dot(&basis[i_col]))
+        });
+        [zero, rx, ry]
+    });
+    let (w, dwdu, ddwddu) =
+        crate::tri2_dkt::wdwddw_plate_bending(&p2_ini, &u, thick, young, poisson);
+    // derivative of the rotations `du[i_node][i_rot][j_node][j_dof]`
+    let mut du = [[[[zero; 6]; 3]; 2]; 3];
+    for (i_node, i_rot) in itertools::iproduct!(0..3, 0..2) {
+        let (sign, i_col) = dof2sign_col[i_rot];
+        let d = &d_def[i_node];
+        let dxf = d.cross(&f[i_col]);
+        for i_dim in 0..3 {
+            for j_node in 0..3 {
+                du[i_node][i_rot][j_node][i_dim] = sign * dndx[j_node][i_col] * d[i_dim];
+            }
+            du[i_node][i_rot][i_node][3 + i_dim] = sign * dxf[i_dim];
+        }
+    }
+    let mut dw = [[zero; 6]; 3];
+    let mut ddw = [[[zero; 36]; 3]; 3];
+    for (i_node, i_rot) in itertools::iproduct!(0..3, 0..2) {
+        let moment = dwdu[i_node][1 + i_rot];
+        // `d(moment)`
+        let mut dm = [[zero; 6]; 3];
+        for (k_node, k_rot, j_node, j_dof) in itertools::iproduct!(0..3, 0..2, 0..3, 0..6) {
+            dm[j_node][j_dof] = dm[j_node][j_dof]
+                + ddwddu[i_node][k_node][1 + i_rot + 3 * (1 + k_rot)]
+                    * du[k_node][k_rot][j_node][j_dof];
+        }
+        for (j_node, j_dof) in itertools::iproduct!(0..3, 0..6) {
+            let du_j = du[i_node][i_rot][j_node][j_dof];
+            dw[j_node][j_dof] = dw[j_node][j_dof] + moment * du_j;
+            for (k_node, k_dof) in itertools::iproduct!(0..3, 0..6) {
+                let v = &mut ddw[j_node][k_node][j_dof + 6 * k_dof];
+                *v = *v + du_j * dm[k_node][k_dof];
+            }
+        }
+        if is_spd_projection {
+            continue;
+        }
+        let (sign, i_col) = dof2sign_col[i_rot];
+        let (d, f) = (&d_def[i_node], &f[i_col]);
+        // `omega * (d x v)` where `v` is the change of the tangent vector
+        let skew = crate::mat3_col_major::from_vec3_to_skew_mat(d);
+        for (j_node, a, b) in itertools::iproduct!(0..3, 0..3, 0..3) {
+            let v = moment * sign * dndx[j_node][i_col] * skew[a + 3 * b];
+            let e = &mut ddw[i_node][j_node][3 + a + 6 * b];
+            *e = *e + v;
+            let e = &mut ddw[j_node][i_node][b + 6 * (3 + a)];
+            *e = *e + v;
+        }
+        // `0.5 * (omega x (omega x d)) * f`
+        for (a, b) in itertools::iproduct!(0..3, 0..3) {
+            let delta = if a == b { d.dot(f) } else { zero };
+            let e = &mut ddw[i_node][i_node][3 + a + 6 * (3 + b)];
+            *e = *e + moment * sign * (half * (d[a] * f[b] + f[a] * d[b]) - delta);
+        }
     }
     (w, dw, ddw)
 }
@@ -171,101 +118,124 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tri3_mitc::tests::{assert_close, cantilever_tip_displacements, sample_tri};
+    use crate::tri2_mitc::tests::{assert_close, sample_tri};
     use rand::RngExt;
     use rand::SeedableRng;
 
+    type Node3 = [[f64; 3]; 3];
+
+    /// random undeformed positions, undeformed directors, deformed positions and deformed directors
+    fn sample_shell(rng: &mut rand_chacha::ChaChaRng) -> [Node3; 4] {
+        use crate::vec3::Vec3;
+        let mut noise = |mag: f64| -> Node3 {
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-mag..mag)))
+        };
+        let rot = |r: &[f64; 3], v: Node3| {
+            let r = crate::vec3::to_mat3_from_axisangle_vec(r);
+            v.map(|v| crate::mat3_col_major::mult_vec(&r, &v))
+        };
+        let add = |a: Node3, b: Node3| std::array::from_fn(|i| a[i].add(&b[i]));
+        let p = [[0., 0., 0.], [1., 0.1, 0.], [0.2, 0.9, 0.]];
+        let p = add(p, noise(0.2));
+        let n = crate::tri3::normal(&p[0], &p[1], &p[2]).normalize();
+        let d_ini = add([n; 3], noise(0.2)).map(|d| d.normalize());
+        let d_def = add([n; 3], noise(0.3)).map(|d| d.normalize());
+        let p_def = add(p, noise(0.1));
+        let r = noise(2.0)[0];
+        [p, d_ini, rot(&r, p_def), rot(&r, d_def)]
+    }
+
     #[test]
-    fn test_derivatives() {
+    fn test_shell_derivatives() {
         let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
         let eps = 1.0e-4;
-        for _itr in 0..200 {
-            let p = sample_tri(&mut rng);
-            let u0: [[f64; 3]; 3] =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-0.5..0.5)));
-            let thick = rng.random_range(0.01..1.0);
-            let young = rng.random_range(0.01..1.0);
-            let poisson = rng.random_range(0.0..0.45);
-            let eval = |u: &[[f64; 3]; 3]| wdwddw_plate_bending(&p, u, thick, young, poisson);
-            let (_, dw0, ddw0) = eval(&u0);
-            for (j_node, j_dof) in itertools::iproduct!(0..3, 0..3) {
-                let (mut up, mut um) = (u0, u0);
-                up[j_node][j_dof] += eps;
-                um[j_node][j_dof] -= eps;
-                let (wp, dwp, _) = eval(&up);
-                let (wm, dwm, _) = eval(&um);
-                assert_close((wp - wm) / (2. * eps), dw0[j_node][j_dof], 1.0e-7);
-                for (i_node, i_dof) in itertools::iproduct!(0..3, 0..3) {
-                    let num = (dwp[i_node][i_dof] - dwm[i_node][i_dof]) / (2. * eps);
-                    let ana = ddw0[i_node][j_node][i_dof + 3 * j_dof];
-                    assert_close(num, ana, 1.0e-7);
-                    assert_close(ddw0[j_node][i_node][j_dof + 3 * i_dof], ana, 1.0e-12);
+        for _itr in 0..20 {
+            let [p_ini, d_ini, p_def, d_def] = sample_shell(&mut rng);
+            let eval = |u: &[[f64; 6]; 3], is_spd: bool| {
+                let p = std::array::from_fn(|i| std::array::from_fn(|k| p_def[i][k] + u[i][k]));
+                let d = std::array::from_fn(|i| {
+                    let omega = [u[i][3], u[i][4], u[i][5]];
+                    let r = crate::vec3::to_mat3_from_axisangle_vec(&omega);
+                    crate::mat3_col_major::mult_vec(&r, &d_def[i])
+                });
+                wdwddw_shell_bending(&p_ini, &d_ini, &p, &d, 0.9, 1.2, 0.3, is_spd)
+            };
+            let zero = [[0f64; 6]; 3];
+            let (w0, dw0, ddw0) = eval(&zero, false);
+            // The derivatives are defined at `omega = 0`, so only the energy is differentiated
+            let w = |i: (usize, usize), hi: f64, j: (usize, usize), hj: f64| {
+                let mut u = zero;
+                u[i.0][i.1] += hi;
+                u[j.0][j.1] += hj;
+                eval(&u, false).0
+            };
+            for i in itertools::iproduct!(0..3, 0..6) {
+                let num = (w(i, eps, i, 0.) - w(i, -eps, i, 0.)) / (2. * eps);
+                assert_close(num, dw0[i.0][i.1], 1.0e-6);
+                for j in itertools::iproduct!(0..3, 0..6) {
+                    let num = (w(i, eps, j, eps) - w(i, eps, j, -eps) - w(i, -eps, j, eps)
+                        + w(i, -eps, j, -eps))
+                        / (4. * eps * eps);
+                    let ana = ddw0[i.0][j.0][i.1 + 6 * j.1];
+                    assert_close(num, ana, 1.0e-5);
+                    assert_close(ddw0[j.0][i.0][j.1 + 6 * i.1], ana, 1.0e-12);
                 }
             }
-        }
-    }
-
-    /// compare with the exact curvature and energy for the rigid motion and constant curvature
-    #[test]
-    fn test_patch() {
-        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
-        let (thick, young, poisson) = (0.3, 1.2, 0.3);
-        for _itr in 0..100 {
-            let p = sample_tri(&mut rng);
-            let area = crate::tri2::area(&p[0], &p[1], &p[2]);
-            let [a, b, c]: [f64; 3] = std::array::from_fn(|_| rng.random_range(-1f64..1f64));
-            let eval = |u: &[[f64; 3]; 3]| wdwddw_plate_bending(&p, u, thick, young, poisson).0;
-            // rigid motion
-            let w = eval(&p.map(|[x, y]| [a + b * x + c * y, c, -b]));
-            assert_close(w, 0., 1.0e-12);
-            // `w = 0.5 * a * x^2 + b * x * y + 0.5 * c * y^2`
-            let u = p.map(|[x, y]| {
-                [
-                    0.5 * a * x * x + b * x * y + 0.5 * c * y * y,
-                    b * x + c * y,
-                    -a * x - b * y,
-                ]
-            });
-            let bmat = dcurvature(&p, 0.2, 0.5);
-            for (b_i, k_ana) in bmat.iter().zip([-a, -c, -2. * b]) {
-                let k: f64 = itertools::iproduct!(0..3, 0..3)
-                    .map(|(i, j)| b_i[i][j] * u[i][j])
+            // positive semi-definite approximation
+            let (w1, dw1, ddw1) = eval(&zero, true);
+            assert_eq!((w0, dw0), (w1, dw1));
+            for _ in 0..10 {
+                let x: [[f64; 6]; 3] =
+                    std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-1f64..1.)));
+                let xax: f64 = itertools::iproduct!(0..3, 0..3, 0..6, 0..6)
+                    .map(|(i, j, k, l)| x[i][k] * ddw1[i][j][k + 6 * l] * x[j][l])
                     .sum();
-                assert_close(k, k_ana, 1.0e-10);
+                assert!(xax > -1.0e-10);
             }
-            let stiff = young * thick.powi(3) / (12. * (1. - poisson * poisson));
-            let density =
-                0.5 * stiff * (a * a + c * c + 2. * poisson * a * c + 2. * (1. - poisson) * b * b);
-            assert_close(eval(&u), density * area, 1.0e-10);
         }
     }
 
-    /// the energy does not depend on the order of the vertices
+    /// the energy does not change by the rigid motion
     #[test]
-    fn test_isotropy() {
+    fn test_shell_objectivity() {
+        use crate::vec3::Vec3;
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+        let r = crate::vec3::to_mat3_from_axisangle_vec(&[1.3, -0.7, 2.1]);
+        let rot = |v: [f64; 3]| crate::mat3_col_major::mult_vec(&r, &v);
+        for _itr in 0..100 {
+            let [p_ini, d_ini, p_def, d_def] = sample_shell(&mut rng);
+            let eval = |p: &Node3, d: &Node3| {
+                wdwddw_shell_bending(&p_ini, &d_ini, p, d, 0.3, 1.2, 0.3, false)
+            };
+            let w0 = eval(&p_def, &d_def).0;
+            let w1 = eval(&p_def.map(|p| rot(p).add(&[1., 2., 3.])), &d_def.map(rot)).0;
+            assert_close(w0, w1, 1.0e-12);
+            // rigid motion of the undeformed shape
+            let (w, dw, _) = eval(&p_ini.map(rot), &d_ini.map(rot));
+            assert!(w.abs() < 1.0e-20);
+            assert!(dw.as_flattened().iter().all(|v| v.abs() < 1.0e-12));
+        }
+    }
+
+    /// the hessian at the flat undeformed state is the one of the plate bending
+    #[test]
+    fn test_shell_small_deformation() {
         let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
         for _itr in 0..100 {
             let p = sample_tri(&mut rng);
-            let u: [[f64; 3]; 3] =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-0.5..0.5)));
-            let (w0, _, _) = wdwddw_plate_bending(&p, &u, 0.3, 1.2, 0.3);
-            let (w1, _, _) =
-                wdwddw_plate_bending(&[p[1], p[2], p[0]], &[u[1], u[2], u[0]], 0.3, 1.2, 0.3);
-            assert_close(w0, w1, 1.0e-10);
-        }
-    }
-
-    /// deflection of a cantilever under the gravity is compared with the beam theory
-    #[test]
-    fn test_cantilever() {
-        let (lenx, leny, thick, young) = (1.0f64, 0.2f64, 0.05f64, 2.0e4);
-        let (rho, gravity) = (1.0, -10.0);
-        let load = thick * leny * rho * gravity;
-        let disp = load * lenx.powi(4) / (8. * young * thick.powi(3) * leny / 12.);
-        for d in cantilever_tip_displacements(lenx, leny, thick, rho * gravity, |p| {
-            wdwddw_plate_bending(p, &[[0.; 3]; 3], thick, young, 0.).2
-        }) {
-            assert!((d / disp - 1.).abs() < 0.01, "{}", d / disp);
+            let p3 = p.map(|p| [p[0], p[1], 0.]);
+            let d = [[0., 0., 1.]; 3];
+            let ddw0 = crate::tri2_dkt::wdwddw_plate_bending(&p, &[[0.; 3]; 3], 0.3, 1.2, 0.3).2;
+            let ddw1 = wdwddw_shell_bending(&p3, &d, &p3, &d, 0.3, 1.2, 0.3, false).2;
+            // `[w, rx, ry]` in `[x, omega]`
+            let dof = [2, 3, 4];
+            for (i, j, k, l) in itertools::iproduct!(0..3, 0..3, 0..3, 0..3) {
+                assert_close(
+                    ddw1[i][j][dof[k] + 6 * dof[l]],
+                    ddw0[i][j][k + 3 * l],
+                    1.0e-10,
+                );
+            }
         }
     }
 }

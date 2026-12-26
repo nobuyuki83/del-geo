@@ -6,7 +6,7 @@
 /// gradient of the shape functions and the area
 ///
 /// The gradient is independent of the orientation of the triangle.
-fn dndx_area<T>(p_ini: &[[T; 2]; 3]) -> ([[T; 2]; 3], T)
+pub(crate) fn dndx_area<T>(p_ini: &[[T; 2]; 3]) -> ([[T; 2]; 3], T)
 where
     T: num_traits::Float,
 {
@@ -16,7 +16,7 @@ where
 }
 
 /// orthonormal basis `[ex, ey]` on a 3D triangle and the vertex positions in the basis
-fn to_local<T>(p: &[[T; 3]; 3]) -> ([[T; 3]; 2], [[T; 2]; 3])
+pub(crate) fn to_local<T>(p: &[[T; 3]; 3]) -> ([[T; 3]; 2], [[T; 2]; 3])
 where
     T: num_traits::Float,
 {
@@ -33,7 +33,7 @@ where
 }
 
 /// columns of the 3x2 deformation gradient
-fn deformation_gradient<T>(dndx: &[[T; 2]; 3], p_def: &[[T; 3]; 3]) -> [[T; 3]; 2]
+pub(crate) fn deformation_gradient<T>(dndx: &[[T; 2]; 3], p_def: &[[T; 3]; 3]) -> [[T; 3]; 2]
 where
     T: num_traits::Float,
 {
