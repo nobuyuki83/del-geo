@@ -31,6 +31,7 @@ pub mod edge;
 pub mod edge2;
 pub mod edge3;
 pub mod edge3hinge;
+pub mod eqn_elastoplastic;
 pub mod eqn_navierstokes;
 pub mod eqn_poisson;
 pub mod eqn_solidhyper;

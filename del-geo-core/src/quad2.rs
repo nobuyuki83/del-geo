@@ -402,3 +402,125 @@ mod tests_poisson {
         }
     }
 }
+
+// -------------------------------------------
+// elasto-plastic solid
+
+/// incremental potential of the elasto-plastic solid in the plane strain condition
+///
+/// The elasticity is the quadratic energy of the Hencky strain and the plasticity is the von Mises
+/// model with the linear isotropic hardening. See [`crate::eqn_elastoplastic`] for the detail.
+/// The potential is per unit thickness and integrated with 2x2 Gaussian quadrature.
+///
+/// * `p_ini` - undeformed node positions
+/// * `p_def` - deformed node positions at the end of the step
+/// * `quadrature2state` - history variables of the quadrature points at the beginning of the step
+/// * `material` - material parameters
+///
+/// # Return
+/// `None` if the element is inverted at a quadrature point. Otherwise, `(w, dw, ddw, quadrature2state)`
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`, i.e., internal force
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 2x2 matrix), i.e., consistent tangent
+/// * `quadrature2state` - history variables at the end of the step
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_elastoplastic<Real>(
+    p_ini: &[[Real; 2]; 4],
+    p_def: &[[Real; 2]; 4],
+    quadrature2state: &[crate::eqn_elastoplastic::PlasticState<Real>; 4],
+    material: &crate::eqn_elastoplastic::Material<Real>,
+) -> Option<(
+    Real,
+    [[Real; 2]; 4],
+    [[[Real; 4]; 4]; 4],
+    [crate::eqn_elastoplastic::PlasticState<Real>; 4],
+)>
+where
+    Real: num_traits::Float + std::fmt::Debug + 'static,
+    crate::quadrature_line::Quad<Real>: crate::quadrature_line::QuadratureLine<Real>,
+{
+    use crate::eqn_elastoplastic as eqn;
+    use crate::quadrature_line::QuadratureLine;
+    let zero = Real::zero();
+    let quadrature: &[[Real; 2]] = crate::quadrature_line::Quad::<Real>::hoge(1);
+    let mut w = zero;
+    let mut dw = [[zero; 2]; 4];
+    let mut ddw = [[[zero; 4]; 4]; 4];
+    let mut quadrature2state_new = *quadrature2state;
+    for (state, (ir0, ir1)) in quadrature2state_new
+        .iter_mut()
+        .zip(itertools::iproduct!(0..2, 0..2))
+    {
+        let (dndx, detwei) = grad_shapefunc(p_ini, quadrature, ir0, ir1);
+        let f = crate::eqn_solidhyper::deformation_gradient(&dndx, p_def);
+        let response = eqn::plane_strain(&f, state, material)?;
+        eqn::add_wdwddw((&mut w, &mut dw, &mut ddw), &dndx, &response, detwei);
+        *state = response.state;
+    }
+    Some((w, dw, ddw, quadrature2state_new))
+}
+
+#[cfg(test)]
+mod tests_elastoplastic {
+    use super::*;
+    use crate::eqn_elastoplastic::tests::{MATERIAL, sample_state};
+    use crate::eqn_elastoplastic::{Material, PlasticState};
+    use crate::eqn_solidhyper::tests::{assert_close, check_wdwddw, perturb_nodes};
+
+    const SQUARE: [[f64; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+
+    #[test]
+    fn test_wdwddw_elastoplastic() {
+        for seed in 0..10 {
+            let p_ini = perturb_nodes(&SQUARE, 0.2, seed);
+            let p_def = perturb_nodes(&p_ini, 0.2, 100 + seed);
+            let states = std::array::from_fn(|i| sample_state(4 * seed + i as u64));
+            check_wdwddw(&p_def, |p| {
+                let (w, dw, ddw, _) = wdwddw_elastoplastic(&p_ini, p, &states, &MATERIAL).unwrap();
+                (w, dw, ddw)
+            });
+        }
+    }
+
+    /// The hessian at the rest shape is the stiffness matrix of the linear elasticity
+    #[test]
+    fn test_small_deformation() {
+        let p_ini = perturb_nodes(&SQUARE, 0.2, 0);
+        let states = [PlasticState::new(); 4];
+        let (w, dw, ddw, _) = wdwddw_elastoplastic(&p_ini, &p_ini, &states, &MATERIAL).unwrap();
+        assert!(w.abs() < 1.0e-12);
+        assert!(dw.as_flattened().iter().all(|v| v.abs() < 1.0e-12));
+        let ddw1 = ddw_solidlinear(&p_ini, MATERIAL.lambda, MATERIAL.myu, 1);
+        for (i, j, k) in itertools::iproduct!(0..4, 0..4, 0..4) {
+            assert_close(ddw[i][j][k], ddw1[i][j][k], 1.0e-10);
+        }
+    }
+
+    /// A distorted element under the uniform simple shear, which yields when the shear stress
+    /// is `yield_stress / sqrt(3)`. All the quadrature points have the same state.
+    #[test]
+    fn test_uniform_shear() {
+        let material = Material {
+            hardening: 0.0,
+            yield_stress: 1.0e-3,
+            ..MATERIAL
+        };
+        let p_ini = perturb_nodes(&SQUARE, 0.2, 0);
+        let area = crate::tri2::area(&p_ini[0], &p_ini[1], &p_ini[2])
+            + crate::tri2::area(&p_ini[0], &p_ini[2], &p_ini[3]);
+        let tau_yield = material.yield_stress / 3f64.sqrt();
+        let gamma = 2. * tau_yield / material.myu; // twice of the yield strain
+        let p_def = p_ini.map(|[x, y]| [x + gamma * y, y]);
+        let (w, _, _, states) =
+            wdwddw_elastoplastic(&p_ini, &p_def, &[PlasticState::new(); 4], &material).unwrap();
+        // elastic energy and dissipation
+        let w1 = area * tau_yield * (0.5 * gamma + 0.25 * gamma);
+        assert!((w - w1).abs() < 1.0e-3 * w1, "{w} {w1}");
+        for state in states {
+            assert!((state.alpha - 0.5 * gamma / 3f64.sqrt()).abs() < 1.0e-3 * gamma);
+            assert_close(state.alpha, states[0].alpha, 1.0e-12);
+        }
+        // inversion
+        let p_inv = p_ini.map(|[x, y]| [-x, y]);
+        assert!(wdwddw_elastoplastic(&p_ini, &p_inv, &states, &material).is_none());
+    }
+}
