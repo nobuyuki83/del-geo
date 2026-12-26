@@ -131,7 +131,7 @@ mod tests {
             std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-mag..mag)))
         };
         let rot = |r: &[f64; 3], v: Node3| {
-            let r = crate::vec3::to_mat3_from_axisangle_vec(r);
+            let r = crate::vec3_axisangle::to_mat3(r);
             v.map(|v| crate::mat3_col_major::mult_vec(&r, &v))
         };
         let add = |a: Node3, b: Node3| std::array::from_fn(|i| a[i].add(&b[i]));
@@ -155,7 +155,7 @@ mod tests {
                 let p = std::array::from_fn(|i| std::array::from_fn(|k| p_def[i][k] + u[i][k]));
                 let d = std::array::from_fn(|i| {
                     let omega = [u[i][3], u[i][4], u[i][5]];
-                    let r = crate::vec3::to_mat3_from_axisangle_vec(&omega);
+                    let r = crate::vec3_axisangle::to_mat3(&omega);
                     crate::mat3_col_major::mult_vec(&r, &d_def[i])
                 });
                 wdwddw_shell_bending(&p_ini, &d_ini, &p, &d, 0.9, 1.2, 0.3, is_spd)
@@ -200,7 +200,7 @@ mod tests {
     fn test_shell_objectivity() {
         use crate::vec3::Vec3;
         let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
-        let r = crate::vec3::to_mat3_from_axisangle_vec(&[1.3, -0.7, 2.1]);
+        let r = crate::vec3_axisangle::to_mat3(&[1.3, -0.7, 2.1]);
         let rot = |v: [f64; 3]| crate::mat3_col_major::mult_vec(&r, &v);
         for _itr in 0..100 {
             let [p_ini, d_ini, p_def, d_def] = sample_shell(&mut rng);

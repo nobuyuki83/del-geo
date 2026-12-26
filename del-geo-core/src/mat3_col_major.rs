@@ -293,7 +293,7 @@ pub fn from_axisangle_vec<T>(n: &[T; 3]) -> [T; 9]
 where
     T: num_traits::Float + std::fmt::Debug,
 {
-    crate::vec3::to_mat3_from_axisangle_vec(n)
+    crate::vec3_axisangle::to_mat3(n)
 }
 
 // above: from methods

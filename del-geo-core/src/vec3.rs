@@ -109,84 +109,6 @@ where
     [v[0], v[1], v[2], w]
 }
 
-/// From axis-angle vector returns a rotation matrix
-pub fn to_mat3_from_axisangle_vec<T>(w: &[T; 3]) -> [T; 9]
-where
-    T: num_traits::Float + std::fmt::Debug,
-{
-    let one = T::one();
-    let half = one / (one + one);
-    let sqt = w.squared_norm();
-    if sqt <= T::epsilon() {
-        // infinitesimal rotation approximation I + skew(w) + 1/2skew(w)^2
-        return [
-            one + half * (w[0] * w[0] - sqt),
-            w[2] + half * w[1] * w[0],
-            -w[1] + half * w[2] * w[0],
-            -w[2] + half * w[0] * w[1],
-            one + half * (w[1] * w[1] - sqt),
-            w[0] + half * w[2] * w[1],
-            w[1] + half * w[0] * w[2],
-            -w[0] + half * w[1] * w[2],
-            one + half * (w[2] * w[2] - sqt),
-        ];
-        /*
-        return [
-            one,
-            w[2],
-            -w[1],
-            -w[2],
-            one,
-            w[0],
-            w[1],
-            -w[0],
-            one,
-        ];
-         */
-    }
-    let t = sqt.sqrt();
-    let invt = one / t;
-    let n = [w[0] * invt, w[1] * invt, w[2] * invt];
-    let c0 = t.cos();
-    let s0 = t.sin();
-    [
-        c0 + (one - c0) * n[0] * n[0],
-        n[2] * s0 + (one - c0) * n[1] * n[0],
-        -n[1] * s0 + (one - c0) * n[2] * n[0],
-        -n[2] * s0 + (one - c0) * n[0] * n[1],
-        c0 + (one - c0) * n[1] * n[1],
-        n[0] * s0 + (one - c0) * n[2] * n[1],
-        n[1] * s0 + (one - c0) * n[0] * n[2],
-        -n[0] * s0 + (one - c0) * n[1] * n[2],
-        c0 + (one - c0) * n[2] * n[2],
-    ]
-}
-
-#[test]
-fn test_to_mat3_from_axisangle_vec() {
-    {
-        // vec3 to Rotation matrix and then back to vec3
-        let aa0 = [1.0, 0.3, -0.5f64];
-        let rmat = to_mat3_from_axisangle_vec(&aa0);
-        let aa1 = crate::mat3_col_major::to_vec3_axisangle_from_rot_mat(&rmat);
-        assert!(distance(&aa0, &aa1) < 1.0e-5);
-    }
-    {
-        // test small angle rotation
-        let org = [1.0, 0.3, -0.5f64].normalize().scale(f64::EPSILON.sqrt());
-        let a0 = org.scale(1.6);
-        let a1 = org.scale(0.8);
-        let r0 = to_mat3_from_axisangle_vec(&a0);
-        let r1 = to_mat3_from_axisangle_vec(&a1);
-        use crate::mat3_col_major::Mat3ColMajor;
-        let r0a = r1.mult_mat_col_major(&r1);
-        for i in 0..9 {
-            let err = (r0[i] - r0a[i]).abs();
-            assert!(err < f64::EPSILON);
-        }
-    }
-}
-
 fn to_mat3_from_dw_normalize<T>(u: &[T; 3]) -> [T; 9]
 where
     T: num_traits::Float,
@@ -400,27 +322,6 @@ where
     Real: num_traits::Float,
 {
     x.scale(alpha).add(y)
-}
-
-pub fn to_quaternion_from_axis_angle_vector<Real>(a: &[Real; 3]) -> [Real; 4]
-where
-    Real: num_traits::Float,
-{
-    let one = Real::one();
-    let two = one + one;
-    let half = one / two;
-    let one8th = one / (two * two * two);
-    let sqlen = a.squared_norm();
-    if sqlen <= Real::epsilon() {
-        return [half * a[0], half * a[1], half * a[2], one - one8th * sqlen];
-    }
-    let lena = sqlen.sqrt();
-    [
-        (lena * half).sin() * a[0] / lena,
-        (lena * half).sin() * a[1] / lena,
-        (lena * half).sin() * a[2] / lena,
-        (lena * half).cos(),
-    ]
 }
 
 pub fn mirror_reflection<Real>(v: &[Real; 3], nrm: &[Real; 3]) -> [Real; 3]

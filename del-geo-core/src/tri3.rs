@@ -1148,7 +1148,7 @@ fn test_wdwddw_mips() {
             }
         }
     };
-    let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, 1.0, 0.5]);
+    let rot = crate::vec3_axisangle::to_mat3(&[0.3, 1.0, 0.5]);
     let eps = 1.0e-5;
     let assert_close = |num: f64, ana: f64| {
         assert!(

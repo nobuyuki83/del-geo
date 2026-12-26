@@ -376,7 +376,7 @@ mod tests {
             [0.1, 0.05, 0.],
             [1.1, -0.1, 0.],
         ];
-        let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, -0.7, 0.5]);
+        let rot = crate::vec3_axisangle::to_mat3(&[0.3, -0.7, 0.5]);
         let p_def = p_ini.map(|p| crate::mat3_col_major::mult_vec(&rot, &p).add(&[0.2, 0.4, -0.3]));
         let (w, dw, _) = wdwddw_quadratic_bending(&p_ini, &p_def, STIFF);
         assert!(w.abs() < 1.0e-20);

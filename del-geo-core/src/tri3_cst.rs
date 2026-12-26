@@ -337,7 +337,7 @@ mod tests {
             }
             // known deformation followed by a rigid motion
             let (sx, sy, shear) = (1.5, 0.8, 0.3);
-            let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, -0.7, 0.5]);
+            let rot = crate::vec3_axisangle::to_mat3(&[0.3, -0.7, 0.5]);
             let p_def = p_ini.map(|[x, y]| {
                 let q = [sx * x + shear * y, sy * y, 0.];
                 crate::mat3_col_major::mult_vec(&rot, &q).add(&[0.1, 0.2, 0.3])

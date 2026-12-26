@@ -20,6 +20,7 @@ pub mod mat4_col_major;
 pub mod obb3;
 pub mod vec2;
 pub mod vec3;
+pub mod vec3_axisangle;
 //
 pub mod barrier;
 pub mod bezier_cubic;
@@ -53,6 +54,7 @@ pub mod matn_row_major;
 pub mod ndc;
 pub mod obb2;
 pub mod plane;
+pub mod point2_contact;
 pub mod point3_kelvinlet;
 pub mod polynomial_root;
 pub mod prism;

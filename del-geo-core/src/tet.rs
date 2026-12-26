@@ -929,7 +929,7 @@ mod tests_invertible_fem {
     #[test]
     fn test_wdwddw_invertible_fem_rigid_and_flat() {
         let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
-        let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, -0.7, 0.5]);
+        let rot = crate::vec3_axisangle::to_mat3(&[0.3, -0.7, 0.5]);
         for _itr in 0..20 {
             let p_ini = sample_tet_ini(&mut rng);
             for p_def in [p_ini, p_ini.map(|p| rot.mult_vec(&p))] {
@@ -1204,11 +1204,11 @@ mod tests_solidlinear {
     #[test]
     fn test_backward_euler() {
         use crate::eqn_solidhyper::tests::{assert_close, perturb_nodes};
-        use crate::vec3::to_mat3_from_axisangle_vec;
+        use crate::vec3_axisangle::to_mat3;
         let (lambda, myu, rho, dt, g) = (1.3, 0.7, 1.9, 0.3, [0.3, -0.5, 0.8]);
         let vol = volume(&P_INI[0], &P_INI[1], &P_INI[2], &P_INI[3]);
         let zero = [[0.; 3]; 4];
-        let identity = to_mat3_from_axisangle_vec(&[0.; 3]);
+        let identity = to_mat3(&[0.; 3]);
         let linear = |u: &[[f64; 3]; 4], v: &[[f64; 3]; 4]| {
             solidlinear_backward_euler(&P_INI, u, v, lambda, myu, rho, &g, dt).unwrap()
         };
@@ -1220,8 +1220,7 @@ mod tests_solidlinear {
             let velo = perturb_nodes(&zero, 0.5, 3 * seed + 1);
             let dv = perturb_nodes(&zero, 0.5, 3 * seed + 2);
             let velo1 = std::array::from_fn(|i| crate::vec3::add(&velo[i], &dv[i]));
-            let rots =
-                perturb_nodes(&zero, 1.0, 100 + seed).map(|a| to_mat3_from_axisangle_vec(&a));
+            let rots = perturb_nodes(&zero, 1.0, 100 + seed).map(|a| to_mat3(&a));
             // `emat * dv` is the change of the elastic and the inertial forces
             for ((res0, emat), (res1, _)) in [
                 (linear(&disp, &velo), linear(&disp, &velo1)),

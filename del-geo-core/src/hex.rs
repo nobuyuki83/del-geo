@@ -1063,7 +1063,7 @@ mod tests_solidhyper {
         let p_ini = perturb_nodes(&HEX_SIGN, 0.1, 0);
         let [p0, p1, p2, p3, p4, p5, p6, p7] = &p_ini;
         let vol = volume(p0, p1, p2, p3, p4, p5, p6, p7, 1);
-        let rot = crate::vec3::to_mat3_from_axisangle_vec(&[0.3, -0.7, 0.5]);
+        let rot = crate::vec3_axisangle::to_mat3(&[0.3, -0.7, 0.5]);
         let deform = |s: [f64; 3], k: f64| {
             p_ini.map(|[x, y, z]| {
                 let q = [s[0] * x + k * y, s[1] * y, s[2] * z];

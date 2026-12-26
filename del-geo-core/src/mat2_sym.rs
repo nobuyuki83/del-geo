@@ -399,7 +399,7 @@ fn test_wdw_projected_spd_mat3() {
     }
     for i in 0..3 {
         let aa = crate::vec3::basis(i, eps);
-        let w = crate::vec3::to_mat3_from_axisangle_vec(&aa);
+        let w = crate::vec3_axisangle::to_mat3(&aa);
         let r1_mat = crate::mat3_col_major::mult_mat_col_major(&w, &r0_mat);
         let prs1 = crate::mat2x3_col_major::mult_mat3_col_major(
             &p_mat,
@@ -511,7 +511,7 @@ fn test_wdw_inv_projected_spd_mat3() {
     for i in 0..3 {
         use crate::mat3_col_major::Mat3ColMajor;
         let aa = crate::vec3::basis(i, eps);
-        let w = crate::vec3::to_mat3_from_axisangle_vec(&aa);
+        let w = crate::vec3_axisangle::to_mat3(&aa);
         let r1_mat = crate::mat3_col_major::mult_mat_col_major(&w, &r0_mat);
         let prs1 = crate::mat2x3_col_major::mult_mat3_col_major(
             &p_mat,
