@@ -452,3 +452,95 @@ fn hoge() {
     );
     dbg!(&t1);
 }
+
+/// Time until which a moving pair (point-triangle or edge-edge) is guaranteed not to intersect.
+///
+/// The conservative advancement of the distance [Li et al. 2021, "Codimensional Incremental
+/// Potential Contact"]. See [`crate::ccd2::conservative_time_ev`] for the 2D version.
+///
+/// * `SPLIT` - the nodes `0..SPLIT` belong to one side of the pair, and `SPLIT..4` to the other.
+///   One for point-triangle and two for edge-edge
+/// * `s`, `e` - positions of the nodes at the time zero and one. They move linearly in between
+/// * `nearest` - coefficients of the nearest points, i.e.,
+///   [`crate::point3_contact::node2coeff_point_tri`] or
+///   [`crate::point3_contact::node2coeff_edge_edge`]
+/// * `ratio` - the pair stops when the distance is `ratio` times the initial one (`0 < ratio < 1`)
+///
+/// # return
+/// time in `[0, 1]`. It is one if the pair does not get closer than the above distance
+pub fn conservative_time<T, const SPLIT: usize>(
+    s: &[[T; 3]; 4],
+    e: &[[T; 3]; 4],
+    nearest: impl Fn(&[[T; 3]; 4]) -> [T; 4],
+    ratio: T,
+) -> T
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let one = T::one();
+    let d: [[T; 3]; 4] = std::array::from_fn(|i| e[i].sub(&s[i]));
+    let speed = max_relative_norm::<T, SPLIT>(&d);
+    let distance = |t: T| {
+        let x = std::array::from_fn(|i| crate::vec3::axpy(t, &d[i], &s[i]));
+        crate::point3_contact::relative_vector(&x, &nearest(&x)).norm()
+    };
+    let gap = distance(T::zero()) * ratio;
+    let tol = gap * T::from(0.1).unwrap();
+    let mut t = T::zero();
+    loop {
+        // the distance changes slower than `speed`
+        let margin = distance(t) - gap;
+        if margin >= speed * (one - t) {
+            return one;
+        }
+        if margin <= tol {
+            return t;
+        }
+        t = t + margin / speed;
+    }
+}
+
+#[test]
+fn test_conservative_time() {
+    use crate::point3_contact::{node2coeff_edge_edge, node2coeff_point_tri, relative_vector};
+    use rand::RngExt;
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+    let tri = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    let pair = |p: [f64; 3], z: f64| [p, tri[0], tri[1], tri[2]].map(|q| [q[0], q[1], q[2] + z]);
+    let time = |s, e| conservative_time::<f64, 1>(&s, &e, node2coeff_point_tri, 0.1);
+    // the point hits the triangle at 0.5
+    let t = time(pair([0.2, 0.2, 1.], 0.), pair([0.2, 0.2, -1.], 0.));
+    assert!(t < 0.45 + 1.0e-10 && t > 0.44, "{t}");
+    // no relative motion
+    assert_eq!(
+        time(pair([0.2, 0.2, 0.1], 0.), pair([0.2, 0.2, 0.1], 5.)),
+        1.
+    );
+    // random motions
+    type Pair = [[f64; 3]; 4];
+    let mut check = |nearest: fn(&Pair) -> [f64; 4], time: &dyn Fn(&Pair, &Pair) -> f64| {
+        for _ in 0..500 {
+            let [s, e]: [Pair; 2] = std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.random()))
+            });
+            let t = time(&s, &e);
+            let distance = |t: f64| {
+                let x = std::array::from_fn(|i| {
+                    crate::vec3::axpy(t, &crate::vec3::sub(&e[i], &s[i]), &s[i])
+                });
+                crate::vec3::norm(&relative_vector(&x, &nearest(&x)))
+            };
+            let gap = 0.1 * distance(0.);
+            assert!((0..=100).all(|i| distance(t * i as f64 * 0.01) > 0.999 * gap));
+            assert!(t == 1. || distance(t) < 1.11 * gap);
+        }
+    };
+    check(node2coeff_point_tri, &|s, e| {
+        conservative_time::<f64, 1>(s, e, node2coeff_point_tri, 0.1)
+    });
+    check(node2coeff_edge_edge, &|s, e| {
+        conservative_time::<f64, 2>(s, e, node2coeff_edge_edge, 0.1)
+    });
+}

@@ -119,6 +119,43 @@ fn test_intersection_edge2() {
     assert!((r1 - 0.5).abs() < 1e-5f32);
 }
 
+/// Intersection between the infinite extension of the edge `(ps, pe)`
+/// and the line with the origin `lo` and the direction `ld`.
+///
+/// Returns `Some((ratio, t))` such that `(1-ratio) * ps + ratio * pe == lo + t * ld`.
+/// The line hits the edge if `0 <= ratio <= 1`, and it is in front of `lo` if `t > 0`.
+/// Returns `None` if they are parallel.
+pub fn intersection_line<T>(ps: &[T; 2], pe: &[T; 2], lo: &[T; 2], ld: &[T; 2]) -> Option<(T, T)>
+where
+    T: num_traits::Float,
+{
+    use crate::vec2::Vec2;
+    let v0 = ps.sub(lo);
+    let v1 = pe.sub(lo);
+    let c0 = ld.cross(&v0);
+    let c1 = ld.cross(&v1);
+    let denom = c0 - c1;
+    if denom.is_zero() {
+        return None;
+    }
+    Some((c0 / denom, v1.cross(&v0) / denom))
+}
+
+#[test]
+fn test_intersection_line() {
+    let (ps, pe) = ([1f64, -1.], [2., 3.]);
+    let (lo, ld) = ([-0.5, 0.2], [0.7, 0.1]);
+    let (ratio, t) = intersection_line(&ps, &pe, &lo, &ld).unwrap();
+    assert!(ratio > 0. && ratio < 1. && t > 0.);
+    let p = position_from_ratio(&ps, &pe, ratio);
+    let q = crate::vec2::axpy(t, &ld, &lo);
+    assert!(length(&p, &q) < 1.0e-12);
+    // opposite direction
+    let (ratio1, t1) = intersection_line(&ps, &pe, &lo, &[-0.7, -0.1]).unwrap();
+    assert!((ratio - ratio1).abs() < 1.0e-12 && (t + t1).abs() < 1.0e-12);
+    assert!(intersection_line(&ps, &pe, &lo, &[1., 4.]).is_none());
+}
+
 /// # return
 ///
 ///  `(dls0: [T;2], dle0: [T;2], dlds1: [T;2], dlde1: [T;2])`
@@ -195,6 +232,57 @@ where
     let y: T = p1[1] * p0[0] - p1[0] * p0[1];
     let x: T = p0[0] * p1[0] + p0[1] * p1[1];
     y.atan2(x) * T::FRAC_1_PI() * half
+}
+
+/// Contribution of an edge to the (unnormalized) 2D mean value coordinates at the point `po`.
+///
+/// Returns `[tan(theta/2)/|ps-po|, tan(theta/2)/|pe-po|]`, where `theta` is the signed angle
+/// from `ps` to `pe` seen from `po`. Returns `None` if `po` is on the edge (including its end points),
+/// where the weights diverge.
+pub fn mean_value_weights<T>(ps: &[T; 2], pe: &[T; 2], po: &[T; 2]) -> Option<[T; 2]>
+where
+    T: num_traits::Float,
+{
+    use crate::vec2::Vec2;
+    let v0 = ps.sub(po);
+    let v1 = pe.sub(po);
+    let l0 = v0.norm();
+    let l1 = v1.norm();
+    let l01 = l0 * l1;
+    let dot = v0.dot(&v1);
+    let cross = v0.cross(&v1);
+    // choose the expression of `tan(theta/2)` without cancellation
+    let t = if dot > T::zero() {
+        cross / (l01 + dot)
+    } else {
+        let four = T::from(4).unwrap();
+        if cross.abs() <= four * T::epsilon() * l01 {
+            return None;
+        }
+        (l01 - dot) / cross
+    };
+    Some([t / l0, t / l1])
+}
+
+#[test]
+fn test_mean_value_weights() {
+    let po = [0.3f64, -0.2];
+    for i in -17..18 {
+        // `theta` is between -170 and 170 degrees
+        let theta = (i as f64 * 10.0).to_radians();
+        let ps = [po[0] + 2.0, po[1]];
+        let pe = [po[0] + 3.0 * theta.cos(), po[1] + 3.0 * theta.sin()];
+        let [w0, w1] = mean_value_weights(&ps, &pe, &po).unwrap();
+        let t = (theta * 0.5).tan();
+        assert!((w0 - t / 2.0).abs() < 1.0e-10);
+        assert!((w1 - t / 3.0).abs() < 1.0e-10);
+    }
+    let (ps, pe) = ([0f64, 0.], [2., 0.]);
+    assert!(mean_value_weights(&ps, &pe, &[0.5, 0.]).is_none());
+    assert!(mean_value_weights(&ps, &pe, &ps).is_none());
+    assert!(mean_value_weights(&ps, &pe, &pe).is_none());
+    // on the extension of the edge
+    assert_eq!(mean_value_weights(&ps, &pe, &[3., 0.]), Some([0., 0.]));
 }
 
 /// Find the nearest point on a line segment to the origin(0,0)
@@ -679,6 +767,92 @@ fn test_wdwddw_euler_bernoulli_beam() {
             for (i_node, i_dof) in itertools::iproduct!(0..2, 0..3) {
                 assert_close(dw[i_node][i_dof], reaction[i_node][i_dof], 1.0e-10);
             }
+        }
+    }
+}
+
+/// Barrier potential that keeps a point `p` away from the edge `(ps, pe)`, i.e., the
+/// Incremental Potential Contact barrier [Li et al. 2020] for a point-edge pair in 2D.
+///
+/// The energy is `-stiff * (d - dhat)^2 * ln(d / dhat)` if `d < dhat`, where `d` is the distance
+/// between the point and the edge. The magnitude of the contact force is `|dw[0]|`.
+///
+/// * `dhat` - distance where the contact force starts
+/// * `stiff` - stiffness of the barrier
+///
+/// # return
+/// `(w, dw, ddw)` for the nodes in the order of `[p, ps, pe]`, where a block of `ddw` is a
+/// column-major 2x2 matrix. The second derivative of the distance is omitted in `ddw` to make it
+/// positive semi-definite. `None` if the point is farther than `dhat`, where the energy is zero.
+/// The energy is infinite if the point is on the edge.
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_barrier_point<T>(
+    p: &[T; 2],
+    ps: &[T; 2],
+    pe: &[T; 2],
+    dhat: T,
+    stiff: T,
+) -> Option<(T, [[T; 2]; 3], [[[T; 4]; 3]; 3])>
+where
+    T: num_traits::Float,
+{
+    use crate::vec2::Vec2;
+    let (zero, one) = (T::zero(), T::one());
+    let two = one + one;
+    let (ratio, q) = nearest_to_point(ps, pe, p);
+    let v = p.sub(&q);
+    let d = v.norm();
+    if d >= dhat {
+        return None;
+    }
+    if d <= zero {
+        return Some((T::infinity(), [[zero; 2]; 3], [[[zero; 4]; 3]; 3]));
+    }
+    let n = v.scale(one / d);
+    let (s, ln) = (d - dhat, (d / dhat).ln());
+    let w = -stiff * s * s * ln;
+    let dw = -stiff * s * (two * ln + s / d);
+    let ddw = -stiff * (two * ln + two * two * s / d - s * s / (d * d));
+    // gradient of the distance is `node2coeff[i_node] * n`
+    let node2coeff = [one, ratio - one, -ratio];
+    let ddw = node2coeff.map(|ci| {
+        node2coeff.map(|cj| std::array::from_fn(|ij| ddw * ci * cj * n[ij % 2] * n[ij / 2]))
+    });
+    Some((w, node2coeff.map(|c| n.scale(dw * c)), ddw))
+}
+
+#[test]
+fn test_wdwddw_barrier_point() {
+    let (dhat, stiff) = (0.4f64, 2.0);
+    let eval = |x: &[[f64; 2]; 3]| wdwddw_barrier_point(&x[0], &x[1], &x[2], dhat, stiff);
+    let (ps, pe) = ([0.1, -0.2], [1.2, 0.3]);
+    assert!(eval(&[[0.5, 0.6], ps, pe]).is_none());
+    assert_eq!(eval(&[ps, ps, pe]).unwrap().0, f64::INFINITY);
+    let eps = 1.0e-6;
+    // the nearest point is inside the edge (both sides) and on the end points
+    for p in [[0.5, 0.2], [0.8, -0.1], [-0.05, -0.3], [1.4, 0.4]] {
+        let x = [p, ps, pe];
+        let (w, dw, ddw) = eval(&x).unwrap();
+        assert!(w > 0.);
+        for (i_node, i_dim) in itertools::iproduct!(0..3, 0..2) {
+            let (mut xp, mut xm) = (x, x);
+            xp[i_node][i_dim] += eps;
+            xm[i_node][i_dim] -= eps;
+            let num = (eval(&xp).unwrap().0 - eval(&xm).unwrap().0) / (2. * eps);
+            assert!((num - dw[i_node][i_dim]).abs() < 1.0e-7);
+        }
+        // The distance is linear when the point moves along the normal, so the hessian is exact
+        let n = crate::vec2::normalize(&dw[0]);
+        let slope = |s: f64| {
+            let (_, dw, _) = eval(&[crate::vec2::axpy(s, &n, &p), ps, pe]).unwrap();
+            crate::vec2::dot(&dw[0], &n)
+        };
+        let num = (slope(eps) - slope(-eps)) / (2. * eps);
+        let ddw_p = crate::mat2_col_major::mult_vec(&ddw[0][0], &n);
+        assert!((num - crate::vec2::dot(&ddw_p, &n)).abs() < 1.0e-5);
+        // no force for a translation
+        for (i_node, i) in itertools::iproduct!(0..3, 0..4) {
+            assert!((0..3).map(|j| ddw[i_node][j][i]).sum::<f64>().abs() < 1.0e-10);
         }
     }
 }

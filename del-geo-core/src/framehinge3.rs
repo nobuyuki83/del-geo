@@ -475,7 +475,7 @@ mod tests {
                 &frm[1].scale(c[1]),
                 &frm[2].scale(c[2]),
             );
-            let (c1, _) = crate::edge3hinge::cdc_straight_bending(&p);
+            let (c1, _) = crate::edgehinge3::cdc_straight_bending(&p);
             assert!(c.sub(&c1).norm() < 1.0e-8 * (1. + c1.squared_norm()));
         }
     }

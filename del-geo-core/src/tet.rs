@@ -1547,3 +1547,329 @@ mod tests_navierstokes {
         assert_close(tau(1.0e6) * 2., tau(0.5e6), 1.0e-6);
     }
 }
+
+// -------------------------------------------
+// St.Venant-Kirchhoff material
+
+/// elastic energy of the St.Venant-Kirchhoff material and its 1st and 2nd derivatives
+///
+/// The energy is `volume * (0.5 * lambda * tr(E)^2 + myu * tr(E^2))` where `E` is the
+/// Green-Lagrange strain. See [`crate::tri3_cst::wdwddw_stvk`] for the membrane.
+///
+/// * `p_ini` - undeformed vertex positions
+/// * `p_def` - deformed vertex positions
+/// * `lambda`, `myu` - Lamé parameters
+/// * `is_spd_projection` - if `true`, the compressive stress is ignored in the hessian to make it
+///   positive semi-definite
+///
+/// # return
+/// `(w, dw, ddw)`, or `None` if the undeformed tetrahedron is degenerate
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 3x3 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_stvk<T>(
+    p_ini: &[[T; 3]; 4],
+    p_def: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+    is_spd_projection: bool,
+) -> Option<(T, [[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::{mult_mat_col_major, mult_vec, transpose};
+    use crate::vec3::Vec3;
+    let (zero, one) = (T::zero(), T::one());
+    let two = one + one;
+    let half = one / two;
+    let vol = volume(&p_ini[0], &p_ini[1], &p_ini[2], &p_ini[3]);
+    let dndx = dndx(p_ini)?;
+    let f = deformation_gradient(&dndx, p_def);
+    let ft = transpose(&f);
+    let c = mult_mat_col_major(&ft, &f);
+    let id = |ij: usize| if ij.is_multiple_of(4) { one } else { zero };
+    let e: [T; 9] = std::array::from_fn(|ij| (c[ij] - id(ij)) * half);
+    let tr = e[0] + e[4] + e[8];
+    // 2nd Piola-Kirchhoff stress
+    let s: [T; 9] = std::array::from_fn(|ij| lambda * tr * id(ij) + two * myu * e[ij]);
+    let ee = e.iter().fold(zero, |sum, &v| sum + v * v);
+    let w = vol * (half * lambda * tr * tr + myu * ee);
+    let node2fg = dndx.map(|g| mult_vec(&f, &g));
+    let dw = dndx.map(|g| mult_vec(&f, &mult_vec(&s, &g)).scale(vol));
+    // stress for the geometric stiffness
+    let s = if is_spd_projection {
+        let sm = crate::mat3_sym::from_mat3_by_symmetrization(&s);
+        let mut s = [zero; 9];
+        // `None` if the stress is almost zero
+        if let Some((u, l)) = crate::mat3_sym::eigen_decomposition_jacobi(&sm, 20) {
+            for k in 0..3 {
+                let u = [u[k], u[3 + k], u[6 + k]];
+                crate::mat3_col_major::add_in_place_scaled_outer_product(
+                    &mut s,
+                    l[k].max(zero),
+                    &u,
+                    &u,
+                );
+            }
+        }
+        s
+    } else {
+        s
+    };
+    let b = mult_mat_col_major(&f, &ft);
+    let ddw = std::array::from_fn(|i_node| {
+        std::array::from_fn(|j_node| {
+            let (gi, gj) = (&dndx[i_node], &dndx[j_node]);
+            let (fi, fj) = (&node2fg[i_node], &node2fg[j_node]);
+            let gg = gi.dot(gj);
+            let gsg = gi.dot(&mult_vec(&s, gj));
+            std::array::from_fn(|ij| {
+                let (i, j) = (ij % 3, ij / 3);
+                vol * (lambda * fi[i] * fj[j] + myu * (fj[i] * fi[j] + gg * b[ij]) + gsg * id(ij))
+            })
+        })
+    });
+    Some((w, dw, ddw))
+}
+
+#[test]
+fn test_wdwddw_stvk() {
+    use crate::vec3::Vec3;
+    use rand::RngExt;
+    use rand::SeedableRng;
+    type Tet = [[f64; 3]; 4];
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+    let (lambda, myu, eps) = (1.3, 0.7, 1.0e-5);
+    let p_ini: Tet = [
+        [0.1, 0., 0.],
+        [1.2, 0.1, 0.],
+        [0.2, 0.9, 0.1],
+        [0., 0.2, 1.1],
+    ];
+    let eval = |p: &Tet, is_spd| wdwddw_stvk(&p_ini, p, lambda, myu, is_spd).unwrap();
+    // rigid motion
+    let rot = crate::vec3_axisangle::to_mat3(&[0.3, -0.7, 0.5]);
+    let (w, dw, _) = eval(
+        &p_ini.map(|p| crate::mat3_col_major::mult_vec(&rot, &p)),
+        true,
+    );
+    assert!(w.abs() < 1.0e-14 && dw.iter().all(|v| v.norm() < 1.0e-10));
+    // uniaxial stretch
+    let (w, _, _) = eval(&p_ini.map(|p| [p[0] * 1.2, p[1], p[2]]), true);
+    let vol = volume(&p_ini[0], &p_ini[1], &p_ini[2], &p_ini[3]);
+    assert!((w - vol * (0.5 * lambda + myu) * 0.22 * 0.22).abs() < 1.0e-12);
+    let mut num_indefinite = 0;
+    for i_itr in 0..50 {
+        let scale = if i_itr % 2 == 0 { 0.6 } else { 1.5 };
+        let p_def = p_ini.map(|p| {
+            let noise: [f64; 3] = std::array::from_fn(|_| rng.random_range(-0.1..0.1));
+            p.scale(scale).add(&noise)
+        });
+        let (_, dw, ddw) = eval(&p_def, false);
+        for (j_node, j_dim) in itertools::iproduct!(0..4, 0..3) {
+            let (mut pp, mut pm) = (p_def, p_def);
+            pp[j_node][j_dim] += eps;
+            pm[j_node][j_dim] -= eps;
+            let ((wp, dwp, _), (wm, dwm, _)) = (eval(&pp, false), eval(&pm, false));
+            assert!(((wp - wm) / (2. * eps) - dw[j_node][j_dim]).abs() < 1.0e-7);
+            for (i_node, i_dim) in itertools::iproduct!(0..4, 0..3) {
+                let num = (dwp[i_node][i_dim] - dwm[i_node][i_dim]) / (2. * eps);
+                assert!((num - ddw[i_node][j_node][i_dim + 3 * j_dim]).abs() < 1.0e-6);
+            }
+        }
+        let (_, dw_spd, ddw_spd) = eval(&p_def, true);
+        assert_eq!(dw, dw_spd);
+        for _ in 0..50 {
+            let x: Tet =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-1.0..1.)));
+            let xax = |a: &[[[f64; 9]; 4]; 4]| -> f64 {
+                itertools::iproduct!(0..4, 0..4)
+                    .map(|(i, j)| x[i].dot(&crate::mat3_col_major::mult_vec(&a[i][j], &x[j])))
+                    .sum()
+            };
+            assert!(xax(&ddw_spd) > -1.0e-10);
+            assert!(xax(&ddw_spd) > xax(&ddw) - 1.0e-10);
+            num_indefinite += (xax(&ddw) < 0.) as usize;
+            // the projection does nothing for a stretched tetrahedron
+            if scale > 1. {
+                assert!((xax(&ddw_spd) - xax(&ddw)).abs() < 1.0e-8);
+            }
+        }
+    }
+    assert!(num_indefinite > 0);
+}
+
+// -------------------------------------------
+// compressible Neo-Hookean material
+
+/// elastic energy of the compressible Neo-Hookean material and its 1st and 2nd derivatives
+///
+/// The energy is `volume * (0.5 * myu * (tr(F^T * F) - 3) - myu * ln(J) + 0.5 * lambda * ln(J)^2)`
+/// where `F` is the deformation gradient and `J = det(F)`. This is the same as the linear elasticity
+/// for a small strain. The volume can change (`J = 1` is not enforced), but the energy goes to
+/// infinity for `J -> 0`. Thus, the tetrahedron is never inverted in the minimization of the energy
+/// where the line search rejects `None`.
+///
+/// * `p_ini` - undeformed vertex positions
+/// * `p_def` - deformed vertex positions
+/// * `lambda`, `myu` - Lamé parameters
+/// * `is_spd_projection` - if `true`, the negative eigenvalues of the hessian w.r.t. the deformation
+///   gradient are clamped to zero to make the hessian positive semi-definite
+///
+/// # return
+/// `(w, dw, ddw)`, or `None` if the undeformed tetrahedron is degenerate or the deformed one is
+/// degenerate or inverted
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+/// * `ddw[i_node][j_node]` - hessian w.r.t. `p_def` (column-major 3x3 matrix)
+#[allow(clippy::type_complexity)]
+pub fn wdwddw_neohookean<T>(
+    p_ini: &[[T; 3]; 4],
+    p_def: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+    is_spd_projection: bool,
+) -> Option<(T, [[T; 3]; 4], [[[T; 9]; 4]; 4])>
+where
+    T: num_traits::Float + num_traits::FloatConst,
+{
+    use crate::mat3_col_major::{determinant, mult_vec, transpose, try_inverse};
+    use crate::vec3::Vec3;
+    let (zero, one) = (T::zero(), T::one());
+    let half = one / (one + one);
+    let vol = volume(&p_ini[0], &p_ini[1], &p_ini[2], &p_ini[3]);
+    let dndx = dndx(p_ini)?;
+    let f = deformation_gradient(&dndx, p_def);
+    let det = determinant(&f);
+    if det.is_nan() || det <= zero {
+        return None;
+    }
+    let ln = det.ln();
+    let c = myu - lambda * ln;
+    let ff = f.iter().fold(zero, |sum, &v| sum + v * v);
+    let w = vol * (half * myu * (ff - one - one - one) - myu * ln + half * lambda * ln * ln);
+    // 1st Piola-Kirchhoff stress
+    let f_inv_t = transpose(&try_inverse(&f)?);
+    let p: [T; 9] = std::array::from_fn(|i| myu * f[i] - c * f_inv_t[i]);
+    let dw = dndx.map(|g| mult_vec(&p, &g).scale(vol));
+    // The hessian w.r.t. `F` is the sum of `eigenvalue * M * M^T` for nine matrices `M`, which are
+    // `U * Q * V^T` for the singular value decomposition `F = U * S * V^T`.
+    // `M * g` for the gradients of the shape functions `g` gives the contribution to the nodes.
+    let (u, s, v) = svd_with_rotations(&f)?;
+    let u: [[T; 3]; 3] = crate::mat3_col_major::to_columns(&u).into();
+    let v: [[T; 3]; 3] = crate::mat3_col_major::to_columns(&v).into();
+    let node2vg = dndx.map(|g| v.map(|v| v.dot(&g)));
+    let mut ddw = [[[zero; 9]; 4]; 4];
+    let mut add_mode = |eigenvalue: T, node2b: [[T; 3]; 4]| {
+        let eigenvalue = if is_spd_projection {
+            eigenvalue.max(zero)
+        } else {
+            eigenvalue
+        };
+        for (i_node, j_node) in itertools::iproduct!(0..4, 0..4) {
+            crate::mat3_col_major::add_in_place_scaled_outer_product(
+                &mut ddw[i_node][j_node],
+                vol * eigenvalue,
+                &node2b[i_node],
+                &node2b[j_node],
+            );
+        }
+    };
+    // off-diagonal `Q`: symmetric and anti-symmetric
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let r = c / (s[i] * s[j]);
+        for sign in [one, -one] {
+            let node2b = node2vg.map(|vg| {
+                let (a, b) = (u[i].scale(vg[j]), u[j].scale(vg[i] * sign));
+                a.add(&b).scale(T::FRAC_1_SQRT_2())
+            });
+            add_mode(myu + r * sign, node2b);
+        }
+    }
+    // diagonal `Q`. The matrix is divided by `myu` to be independent of the unit
+    let a = |i: usize, j: usize| lambda / (myu * s[i] * s[j]);
+    let d = |i: usize| one + c / (myu * s[i] * s[i]) + a(i, i);
+    let sm = [d(0), d(1), d(2), a(1, 2), a(2, 0), a(0, 1)];
+    let (q, l) = crate::mat3_sym::eigen_decomposition_jacobi(&sm, 30)?;
+    for k in 0..3 {
+        let node2b = node2vg.map(|vg| {
+            (0..3).fold([zero; 3], |sum, i| {
+                sum.add(&u[i].scale(vg[i] * q[k + 3 * i]))
+            })
+        });
+        add_mode(myu * l[k], node2b);
+    }
+    Some((w, dw, ddw))
+}
+
+#[test]
+fn test_wdwddw_neohookean() {
+    use crate::vec3::Vec3;
+    use rand::RngExt;
+    use rand::SeedableRng;
+    type Tet = [[f64; 3]; 4];
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+    let (lambda, myu, eps) = (1.3, 0.7, 1.0e-6);
+    let p_ini: Tet = [
+        [0.1, 0., 0.],
+        [1.2, 0.1, 0.],
+        [0.2, 0.9, 0.1],
+        [0., 0.2, 1.1],
+    ];
+    let vol = volume(&p_ini[0], &p_ini[1], &p_ini[2], &p_ini[3]);
+    let eval = |p: &Tet, is_spd| wdwddw_neohookean(&p_ini, p, lambda, myu, is_spd);
+    // rigid motion, where the hessian is the same as the linear elasticity
+    let rot = crate::vec3_axisangle::to_mat3(&[0.3, -0.7, 0.5]);
+    let p_rot = p_ini.map(|p| crate::mat3_col_major::mult_vec(&rot, &p));
+    let (w, dw, _) = eval(&p_rot, true).unwrap();
+    assert!(w.abs() < 1.0e-14 && dw.iter().all(|v| v.norm() < 1.0e-10));
+    let (_, _, ddw) = eval(&p_ini, true).unwrap();
+    let (ddw_linear, _) = ddw_volume_solidlinear(&p_ini, lambda, myu).unwrap();
+    for (i, j, k) in itertools::iproduct!(0..4, 0..4, 0..9) {
+        assert!((ddw[i][j][k] - ddw_linear[i][j][k]).abs() < 1.0e-8);
+    }
+    // uniform scaling
+    let (w, _, _) = eval(&p_ini.map(|p| p.scale(0.5)), true).unwrap();
+    let ln = 0.125f64.ln();
+    let w_ref = 0.5 * myu * (0.75 - 3.) - myu * ln + 0.5 * lambda * ln * ln;
+    assert!((w - vol * w_ref).abs() < 1.0e-12);
+    // flat and inverted
+    assert!(eval(&p_ini.map(|p| [p[0], p[1], 0.]), true).is_none());
+    assert!(eval(&p_ini.map(|p| [p[0], p[1], -p[2]]), true).is_none());
+    let mut num_indefinite = 0;
+    for i_itr in 0..60 {
+        let scale = [0.6, 1., 1.6][i_itr % 3];
+        let p_def = p_ini.map(|p| {
+            let noise: [f64; 3] = std::array::from_fn(|_| rng.random_range(-0.1..0.1));
+            p.scale(scale).add(&noise)
+        });
+        let (_, dw, ddw) = eval(&p_def, false).unwrap();
+        for (j_node, j_dim) in itertools::iproduct!(0..4, 0..3) {
+            let (mut pp, mut pm) = (p_def, p_def);
+            pp[j_node][j_dim] += eps;
+            pm[j_node][j_dim] -= eps;
+            let (wp, dwp, _) = eval(&pp, false).unwrap();
+            let (wm, dwm, _) = eval(&pm, false).unwrap();
+            assert!(((wp - wm) / (2. * eps) - dw[j_node][j_dim]).abs() < 1.0e-6);
+            for (i_node, i_dim) in itertools::iproduct!(0..4, 0..3) {
+                let num = (dwp[i_node][i_dim] - dwm[i_node][i_dim]) / (2. * eps);
+                let ana = ddw[i_node][j_node][i_dim + 3 * j_dim];
+                assert!((num - ana).abs() < 1.0e-5 * (1. + ana.abs()), "{num} {ana}");
+            }
+        }
+        let (_, dw_spd, ddw_spd) = eval(&p_def, true).unwrap();
+        assert_eq!(dw, dw_spd);
+        for _ in 0..100 {
+            let x: Tet =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-1.0..1.)));
+            let xax = |a: &[[[f64; 9]; 4]; 4]| -> f64 {
+                itertools::iproduct!(0..4, 0..4)
+                    .map(|(i, j)| x[i].dot(&crate::mat3_col_major::mult_vec(&a[i][j], &x[j])))
+                    .sum()
+            };
+            assert!(xax(&ddw_spd) > -1.0e-10);
+            assert!(xax(&ddw_spd) > xax(&ddw) - 1.0e-10);
+            num_indefinite += (xax(&ddw) < 0.) as usize;
+        }
+    }
+    assert!(num_indefinite > 0);
+}
