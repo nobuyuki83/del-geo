@@ -164,6 +164,25 @@ where
     a.iter().map(|&v| v * v).fold(T::zero(), |a, b| a + b)
 }
 
+/// Returns `[c, s]` for the rotation `[[c, -s], [s, c]]` closest to the
+/// column-major matrix `f` in Frobenius norm.
+///
+/// The rotation is unique when the trace and `f[1] - f[2]` are not both zero.
+pub fn closest_rotation<T>(f: &[T; 4]) -> [T; 2]
+where
+    T: num_traits::Float,
+{
+    use crate::vec2::Vec2;
+    [f[0] + f[3], f[1] - f[2]].normalize()
+}
+
+#[test]
+fn test_closest_rotation() {
+    // A nonuniform stretch followed by a counterclockwise quarter turn.
+    assert_eq!(closest_rotation(&[0., 2., -3., 0.]), [0., 1.]);
+    assert_eq!(closest_rotation(&[2., 0., 0., 3.]), [1., 0.]);
+}
+
 /// Singular Value Decomposition (SVD)
 /// input = U * S * V^t
 ///
