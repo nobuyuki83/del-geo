@@ -20,6 +20,7 @@ pub mod mat4_col_major;
 pub mod obb3;
 pub mod vec2;
 pub mod vec3;
+pub mod vec3_4rotsym;
 pub mod vec3_axisangle;
 //
 pub mod barrier;
