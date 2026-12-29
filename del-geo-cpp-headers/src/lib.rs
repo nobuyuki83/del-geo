@@ -10,6 +10,7 @@ impl Headers {
             ("aabb3.h", include_str!("aabb3.h")),
             ("edge2.h", include_str!("edge2.h")),
             ("edge3.h", include_str!("edge3.h")),
+            ("hemisphere.h", include_str!("hemisphere.h")),
             ("hex.h", include_str!("hex.h")),
             ("mat2_sym.h", include_str!("mat2_sym.h")),
             ("mat2x3_col_major.h", include_str!("mat2x3_col_major.h")),
