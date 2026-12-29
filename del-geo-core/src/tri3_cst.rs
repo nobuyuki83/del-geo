@@ -84,7 +84,7 @@ where
 }
 
 /// remove the compression from the 2D stress `[sxx, syy, sxy]`
-fn project_spd<T>(s: &[T; 3]) -> [T; 3]
+pub(crate) fn project_spd<T>(s: &[T; 3]) -> [T; 3]
 where
     T: num_traits::Float + std::fmt::Debug,
 {
@@ -117,6 +117,14 @@ where
     let (dndx, _) = dndx_area(p_ini);
     let f = deformation_gradient(&dndx, p_def);
     (green_lagrange_strain(&f), dstrain(&dndx, &f))
+}
+
+/// geometric stiffness `s : (gi * gj^T)` between two nodes for the stress `[sxx, syy, sxy]`
+pub(crate) fn geometric_stiffness<T>(s: &[T; 3], gi: &[T; 2], gj: &[T; 2]) -> T
+where
+    T: num_traits::Float,
+{
+    s[0] * gi[0] * gj[0] + s[1] * gi[1] * gj[1] + s[2] * (gi[0] * gj[1] + gi[1] * gj[0])
 }
 
 /// elastic energy of the St.Venant-Kirchhoff material and its gradient
@@ -199,11 +207,7 @@ where
         }
     }
     for (i_node, j_node) in itertools::iproduct!(0..3, 0..3) {
-        let (gi, gj) = (&dndx[i_node], &dndx[j_node]);
-        let v = area
-            * (s[0] * gi[0] * gj[0]
-                + s[1] * gi[1] * gj[1]
-                + s[2] * (gi[0] * gj[1] + gi[1] * gj[0]));
+        let v = area * geometric_stiffness(&s, &dndx[i_node], &dndx[j_node]);
         for i_dim in 0..3 {
             let d = &mut ddw[i_node][j_node][i_dim * 4];
             *d = *d + v;
