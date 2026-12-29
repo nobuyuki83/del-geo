@@ -7,6 +7,7 @@
 - The number after a primitive name is the spatial dimension, not the number of nodes. Use the suffix `q` for quadratic elements (e.g., the 10-node tetrahedron is `tetq.rs`, not `tet10.rs`).
 - Mesh-level operations (topology, BVH, iteration over many elements) belong to `del-msh` (at `../del-msh`), which calls the functions here.
 - Take plain arrays (e.g., `&[T; 3]`, `&[[T; 3]; 3]`) as arguments rather than types defined in downstream crates.
+- Keep the file names and the function names in `del-geo-cpp-headers` and `del-geo-core` corresponding to each other as much as possible (e.g., `hemisphere::sample_cos_weighted` is in both `hemisphere.h` and `hemisphere.rs`).
 
 ## Committing changes
 
