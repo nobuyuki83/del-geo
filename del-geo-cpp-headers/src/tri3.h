@@ -180,4 +180,56 @@ __device__ auto intersection_against_line_bwd_wrt_tri(
   return IntersectionAgainstLineBwdWrtTri{t, u, v, d_p0, d_p1, d_p2};
 }
 
+/// Barycentric coordinates of the point in the triangle `abc` nearest to `p`.
+/// See `del_geo_core::tri3::nearest_to_point3_fast`
+__device__ auto nearest_to_point3(const float *a, const float *b,
+                                  const float *c, const float *p)
+    -> cuda::std::array<float, 3> {
+  const auto ratio = [](float num, float den) {
+    return den != 0.f ? num / den : 0.f;
+  };
+  const auto ab = vec3::sub(b, a);
+  const auto ac = vec3::sub(c, a);
+  const auto ap = vec3::sub(p, a);
+  const float d1 = vec3::dot(ab.data(), ap.data());
+  const float d2 = vec3::dot(ac.data(), ap.data());
+  if (d1 <= 0.f && d2 <= 0.f) {
+    return {1.f, 0.f, 0.f};
+  }
+  const auto bp = vec3::sub(p, b);
+  const float d3 = vec3::dot(ab.data(), bp.data());
+  const float d4 = vec3::dot(ac.data(), bp.data());
+  if (d3 >= 0.f && d4 <= d3) {
+    return {0.f, 1.f, 0.f};
+  }
+  const float vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f) {
+    const float v = ratio(d1, d1 - d3);
+    return {1.f - v, v, 0.f};
+  }
+  const auto cp = vec3::sub(p, c);
+  const float d5 = vec3::dot(ab.data(), cp.data());
+  const float d6 = vec3::dot(ac.data(), cp.data());
+  if (d6 >= 0.f && d5 <= d6) {
+    return {0.f, 0.f, 1.f};
+  }
+  const float vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f) {
+    const float w = ratio(d2, d2 - d6);
+    return {1.f - w, 0.f, w};
+  }
+  const float va = d3 * d6 - d5 * d4;
+  if (va <= 0.f && d4 >= d3 && d5 >= d6) {
+    const float w = ratio(d4 - d3, (d4 - d3) + (d5 - d6));
+    return {0.f, 1.f - w, w};
+  }
+  const float den = va + vb + vc;
+  if (den == 0.f) {
+    return {1.f, 0.f, 0.f};
+  }
+  const float v = vb / den;
+  const float w = vc / den;
+  return {1.f - v - w, v, w};
+}
+
 }  // namespace tri3

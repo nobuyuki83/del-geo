@@ -75,4 +75,87 @@ __device__ auto transpose(const float *b)
   };
 }
 
+/// Rotation matrix closest to the matrix `f` in Frobenius norm.
+/// See `del_geo_core::mat3_col_major::closest_rotation`
+__device__ auto closest_rotation(const float *f)
+    -> cuda::std::array<float, 9> {
+  // The quaternion is ordered as `[w, x, y, z]`
+  const float wx = f[5] - f[7], wy = f[6] - f[2], wz = f[1] - f[3];
+  const float xy = f[3] + f[1], xz = f[6] + f[2], yz = f[7] + f[5];
+  float a[4][4] = {{f[0] + f[4] + f[8], wx, wy, wz},
+                   {wx, f[0] - f[4] - f[8], xy, xz},
+                   {wy, xy, f[4] - f[0] - f[8], yz},
+                   {wz, xz, yz, f[8] - f[0] - f[4]}};
+  // the rows are the eigenvectors
+  float q[4][4] = {{1.f, 0.f, 0.f, 0.f},
+                   {0.f, 1.f, 0.f, 0.f},
+                   {0.f, 0.f, 1.f, 0.f},
+                   {0.f, 0.f, 0.f, 1.f}};
+  float sqnrm = 0.f;
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      sqnrm += a[i][j] * a[i][j];
+    }
+  }
+  constexpr float eps = 1.1920929e-7f;
+  for (int i_sweep = 0; i_sweep < 10; ++i_sweep) {
+    float off = 0.f;
+    for (int i = 0; i < 3; ++i) {
+      for (int j = i + 1; j < 4; ++j) {
+        off += a[i][j] * a[i][j];
+      }
+    }
+    if (off <= eps * eps * sqnrm) {
+      break;
+    }
+    for (int i = 0; i < 3; ++i) {
+      for (int j = i + 1; j < 4; ++j) {
+        if (a[i][j] == 0.f) {
+          continue;
+        }
+        const float theta = (a[j][j] - a[i][i]) / (2.f * a[i][j]);
+        const float t =
+            copysignf(1.f / (fabsf(theta) + sqrtf(theta * theta + 1.f)), theta);
+        const float c = 1.f / sqrtf(t * t + 1.f);
+        const float s = t * c;
+        for (int k = 0; k < 4; ++k) {
+          const float aki = a[k][i], akj = a[k][j];
+          a[k][i] = c * aki - s * akj;
+          a[k][j] = s * aki + c * akj;
+        }
+        for (int k = 0; k < 4; ++k) {
+          const float aik = a[i][k], ajk = a[j][k];
+          a[i][k] = c * aik - s * ajk;
+          a[j][k] = s * aik + c * ajk;
+          const float qik = q[i][k], qjk = q[j][k];
+          q[i][k] = c * qik - s * qjk;
+          q[j][k] = s * qik + c * qjk;
+        }
+      }
+    }
+  }
+  int i = 0;
+  for (int j = 1; j < 4; ++j) {
+    if (a[j][j] > a[i][i]) {
+      i = j;
+    }
+  }
+  const float w = q[i][0], x = q[i][1], y = q[i][2], z = q[i][3];
+  const float s = 2.f / (w * w + x * x + y * y + z * z);
+  return {1.f - s * (y * y + z * z), s * (x * y + w * z), s * (x * z - w * y),
+          s * (x * y - w * z), 1.f - s * (x * x + z * z), s * (y * z + w * x),
+          s * (x * z + w * y), s * (y * z - w * x), 1.f - s * (x * x + y * y)};
+}
+
+/// `m += s * a * b^T`
+__device__ void add_in_place_scaled_outer_product(float *m, float s,
+                                                  const float *a,
+                                                  const float *b) {
+  for (int j = 0; j < 3; ++j) {
+    for (int i = 0; i < 3; ++i) {
+      m[i + j * 3] += s * a[i] * b[j];
+    }
+  }
+}
+
 }  // namespace mat3_col_major

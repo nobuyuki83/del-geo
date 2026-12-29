@@ -858,6 +858,111 @@ fn test_rotational_component() {
     }
 }
 
+/// Rotation matrix `R` (i.e., `det(R) = 1`) closest to the matrix `f` in Frobenius norm.
+///
+/// This is `argmax_R tr(R^T f)`, which is the eigenvector with the largest eigenvalue of a symmetric
+/// 4x4 matrix for the quaternion [Davenport 1968], computed by the Jacobi method.
+/// Any matrix is allowed including the singular and inverted ones,
+/// although the closest rotation can be not unique for them.
+pub fn closest_rotation<T>(f: &[T; 9]) -> [T; 9]
+where
+    T: num_traits::Float,
+{
+    let (zero, one) = (T::zero(), T::one());
+    let two = one + one;
+    let [f00, f10, f20, f01, f11, f21, f02, f12, f22] = *f;
+    // The quaternion is ordered as `[w, x, y, z]`
+    let mut a = [[zero; 4]; 4];
+    a[0] = [f00 + f11 + f22, f21 - f12, f02 - f20, f10 - f01];
+    a[1] = [a[0][1], f00 - f11 - f22, f01 + f10, f02 + f20];
+    a[2] = [a[0][2], a[1][2], f11 - f00 - f22, f12 + f21];
+    a[3] = [a[0][3], a[1][3], a[2][3], f22 - f00 - f11];
+    let sqnrm = a.as_flattened().iter().fold(zero, |sum, &v| sum + v * v);
+    // the rows are the eigenvectors
+    let mut q = [[zero; 4]; 4];
+    (0..4).for_each(|i| q[i][i] = one);
+    for _i_sweep in 0..10 {
+        let mut off = zero;
+        for i in 0..3 {
+            for j in i + 1..4 {
+                off = off + a[i][j] * a[i][j];
+            }
+        }
+        if off <= T::epsilon() * T::epsilon() * sqnrm {
+            break;
+        }
+        for i in 0..3 {
+            for j in i + 1..4 {
+                if a[i][j] == zero {
+                    continue;
+                }
+                let theta = (a[j][j] - a[i][i]) / (two * a[i][j]);
+                let t = one / (theta.abs() + (theta * theta + one).sqrt());
+                let t = if theta < zero { -t } else { t };
+                let c = one / (t * t + one).sqrt();
+                let s = t * c;
+                for row in a.iter_mut() {
+                    (row[i], row[j]) = (c * row[i] - s * row[j], s * row[i] + c * row[j]);
+                }
+                for m in [&mut a, &mut q] {
+                    for k in 0..4 {
+                        let (mik, mjk) = (m[i][k], m[j][k]);
+                        m[i][k] = c * mik - s * mjk;
+                        m[j][k] = s * mik + c * mjk;
+                    }
+                }
+            }
+        }
+    }
+    let i = (1..4).fold(0, |i, j| if a[j][j] > a[i][i] { j } else { i });
+    let [w, x, y, z] = q[i];
+    let s = two / (w * w + x * x + y * y + z * z);
+    [
+        one - s * (y * y + z * z),
+        s * (x * y + w * z),
+        s * (x * z - w * y),
+        s * (x * y - w * z),
+        one - s * (x * x + z * z),
+        s * (y * z + w * x),
+        s * (x * z + w * y),
+        s * (y * z - w * x),
+        one - s * (x * x + y * y),
+    ]
+}
+
+#[test]
+fn test_closest_rotation() {
+    use crate::mat3_sym::EigenDecompositionModes;
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0);
+    let trace_rtf = |r: &[f64; 9], f: &[f64; 9]| -> f64 { (0..9).map(|i| r[i] * f[i]).sum() };
+    let mut num_inverted = 0;
+    for _iter in 0..1000 {
+        let f: [f64; 9] = std::array::from_fn(|_| rng.random_range(-1f64..1f64));
+        let r = closest_rotation(&f);
+        assert!((r.determinant() - 1.).abs() < 1.0e-12);
+        let rtr = r.transpose().mult_mat_col_major(&r);
+        assert!(rtr.sub(&from_identity()).squared_norm() < 1.0e-24);
+        // the smallest singular value is subtracted for the inverted matrix
+        let (_, s, _) = svd(&f, EigenDecompositionModes::JacobiNumIter(20)).unwrap();
+        let s_min = s[0].min(s[1]).min(s[2]);
+        let is_inverted = f.determinant() < 0.;
+        num_inverted += is_inverted as usize;
+        let expected = s[0] + s[1] + s[2] - if is_inverted { 2. * s_min } else { 0. };
+        assert!((trace_rtf(&r, &f) - expected).abs() < 1.0e-8);
+        // single precision
+        let r1 = closest_rotation(&f.map(|v| v as f32));
+        let expected_f32 = trace_rtf(&r1.map(|v| v as f64), &f);
+        assert!((expected_f32 - expected).abs() < 1.0e-5);
+    }
+    assert!(num_inverted > 100);
+    // the closest rotation of a rotation is itself
+    let r0 = from_bryant_angles(0.3, -2.9, 1.7);
+    assert!(closest_rotation(&r0).sub(&r0).squared_norm() < 1.0e-24);
+    assert_eq!(closest_rotation(&[0f64; 9]), from_identity());
+    assert_eq!(closest_rotation(&from_identity::<f32>()), from_identity());
+}
+
 /// Jacobian of singular value decomposition
 ///
 /// # Reference

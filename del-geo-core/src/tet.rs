@@ -1873,3 +1873,84 @@ fn test_wdwddw_neohookean() {
     }
     assert!(num_indefinite > 0);
 }
+
+/// Energy density of the fixed corotated model
+/// `myu * |F - R|^2 + lambda / 2 * (det(F) - 1)^2` where the rotation `R` is fixed, and its
+/// derivatives w.r.t. the position of a single node.
+///
+/// The energy is a quadratic function of the position of a node, so the hessian is exact and always
+/// positive semi-definite. If `R` is the rotation closest to `F`
+/// ([`crate::mat3_col_major::closest_rotation`]), the gradient is the same as the one where `R`
+/// changes with `F`, and the quadratic function is not smaller than the energy with the changing `R`.
+///
+/// * `f` - deformation gradient (column-major 3x3 matrix) computed by [`deformation_gradient`]
+/// * `rot` - rotation (column-major 3x3 matrix)
+/// * `dndx` - gradient of the shape function of the node, i.e., `dndx[i_node]` of [`dndx`]
+/// * `lambda`, `myu` - Lamé parameters
+///
+/// # return
+/// `(w, dw, ddw)` per unit undeformed volume, where `ddw` is a column-major 3x3 matrix
+pub fn wdwddw_corotated_wrt_node<T>(
+    f: &[T; 9],
+    rot: &[T; 9],
+    dndx: &[T; 3],
+    lambda: T,
+    myu: T,
+) -> (T, [T; 3], [T; 9])
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::{Mat3ColMajor, from_columns, from_diagonal, to_columns};
+    use crate::vec3::Vec3;
+    let one = T::one();
+    let two = one + one;
+    let diff = f.sub(rot);
+    let (f0, f1, f2) = to_columns(f);
+    // derivative of the determinant
+    let cofactor = from_columns(&f1.cross(&f2), &f2.cross(&f0), &f0.cross(&f1));
+    let dj = cofactor.mult_vec(dndx);
+    let j = f0.dot(&f1.cross(&f2)) - one;
+    let w = myu * diff.squared_norm() + lambda / two * j * j;
+    let dw = diff
+        .mult_vec(dndx)
+        .scale(two * myu)
+        .add(&dj.scale(lambda * j));
+    let mut ddw = from_diagonal(&[two * myu * dndx.squared_norm(); 3]);
+    crate::mat3_col_major::add_in_place_scaled_outer_product(&mut ddw, lambda, &dj, &dj);
+    (w, dw, ddw)
+}
+
+#[test]
+fn test_wdwddw_corotated_wrt_node() {
+    use crate::mat3_col_major::{Mat3ColMajor, closest_rotation, determinant};
+    use crate::vec3::Vec3;
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0);
+    let (lambda, myu) = (2.3, 1.7);
+    let p_ini = [[0., 0., 0.], [1., 0.1, 0.], [0.1, 0.9, 0.], [0., 0.2, 1.1]];
+    let dndx = dndx(&p_ini).unwrap();
+    for _iter in 0..100 {
+        // the tetrahedron can be inverted
+        let p_def = p_ini.map(|p| p.map(|v: f64| v + rng.random_range(-0.6..0.6)));
+        let f = deformation_gradient(&dndx, &p_def);
+        let rot = closest_rotation(&f);
+        // energy where the rotation follows the deformation
+        let energy = |f: &[f64; 9]| {
+            let j = determinant(f) - 1.;
+            myu * f.sub(&closest_rotation(f)).squared_norm() + 0.5 * lambda * j * j
+        };
+        for i_node in 0..4 {
+            let (w, dw, ddw) = wdwddw_corotated_wrt_node(&f, &rot, &dndx[i_node], lambda, myu);
+            assert!((w - energy(&f)).abs() < 1.0e-12);
+            // the function is quadratic if the rotation is fixed
+            let d: [f64; 3] = std::array::from_fn(|_| rng.random_range(-1.0..1.0));
+            let mut p1 = p_def;
+            p1[i_node] = p_def[i_node].add(&d);
+            let f1 = deformation_gradient(&dndx, &p1);
+            let (w1, _, _) = wdwddw_corotated_wrt_node(&f1, &rot, &dndx[i_node], lambda, myu);
+            let expected = w + dw.dot(&d) + 0.5 * d.dot(&ddw.mult_vec(&d));
+            assert!((w1 - expected).abs() < 1.0e-10 * (1. + w1));
+            assert!(energy(&f1) < w1 + 1.0e-10);
+        }
+    }
+}
