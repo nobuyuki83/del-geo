@@ -406,6 +406,10 @@ fn test_intersection_length_against_aabb2() {
     assert!((length - SQRT_2).abs() < 1e-6);
 }
 
+/// Pixels in the image on the line segment, one for each column or row
+///
+/// This includes the pixel next to the end of the segment to make the polyline connected.
+/// The result is empty if the length of the segment is zero because the direction is not defined.
 pub fn overlapping_pixels_dda<Real>(
     (img_width, img_height): (usize, usize),
     p0: &[Real; 2],
@@ -421,11 +425,21 @@ where
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let step = dx.abs().max(dy.abs());
+    let mut res = vec![];
+    if step.is_nan() || step <= zero {
+        return res;
+    }
     let slope_y = dy / step;
     let slope_x = dx / step;
     let mut x = p0[0];
     let mut y = p0[1];
-    let mut res = vec![];
+    let mut push_if_in_image = |x: Real, y: Real| {
+        if x >= zero && x < width_f && y >= zero && y < height_f {
+            let ix: usize = x.as_();
+            let iy: usize = y.as_();
+            res.push(iy * img_width + ix);
+        }
+    };
     let eps = Real::epsilon();
     loop {
         if x < p0[0].min(p1[0]) - eps || x > p0[0].max(p1[0]) + eps {
@@ -434,21 +448,33 @@ where
         if y < p0[1].min(p1[1]) - eps || y > p0[1].max(p1[1]) + eps {
             break;
         }
-        if x >= zero && x < width_f && y >= zero && y < height_f {
-            let ix: usize = x.as_();
-            let iy: usize = y.as_();
-            res.push(iy * img_width + ix);
-        }
+        push_if_in_image(x, y);
         x = x + slope_x;
         y = y + slope_y;
     }
-    {
-        // while this is outside the range, it was necessary to make the polyline connected
-        let ix: usize = x.as_();
-        let iy: usize = y.as_();
-        res.push(iy * img_width + ix);
-    }
+    // while this is outside the segment, it was necessary to make the polyline connected
+    push_if_in_image(x, y);
     res
+}
+
+#[test]
+fn test_overlapping_pixels_dda() {
+    let shape = (8, 4);
+    // the pixel next to the end is included
+    let pix = overlapping_pixels_dda(shape, &[1.5f32, 1.5], &[3.5, 1.5]);
+    assert_eq!(pix, [9, 10, 11, 12]);
+    // the pixels outside the image are not included
+    let pix = overlapping_pixels_dda(shape, &[5.5f32, 1.5], &[7.5, 1.5]);
+    assert_eq!(pix, [13, 14, 15]);
+    let pix = overlapping_pixels_dda(shape, &[2.5f32, 1.5], &[0.5, 1.5]);
+    assert_eq!(pix, [10, 9, 8]);
+    let pix = overlapping_pixels_dda(shape, &[2.5f32, 1.5], &[2.5, 3.5]);
+    assert_eq!(pix, [10, 18, 26]);
+    let pix = overlapping_pixels_dda(shape, &[20.5f32, 9.5], &[25.5, 12.5]);
+    assert!(pix.is_empty());
+    // zero-length segment
+    let pix = overlapping_pixels_dda(shape, &[1.5f32, 1.5], &[1.5, 1.5]);
+    assert!(pix.is_empty());
 }
 
 pub fn ratio_from_position<T>(ps: &[T; 2], pe: &[T; 2], q: &[T; 2]) -> T
