@@ -996,6 +996,120 @@ where
     }
 }
 
+/// Contribution of a triangle to the (unnormalized) 3D mean value coordinates at the point `q`.
+///
+/// Summing the weights over a closed triangle mesh and normalizing them gives the mean value
+/// coordinates. The weights are positive if `q` is behind the triangle, and negative if `q` is
+/// in front of it. They are zero if `q` is on the plane of the triangle but outside the triangle.
+/// Returns `None` if `q` is on the triangle (including its boundary), where the weights diverge.
+///
+/// This is a port of `MeanValueCoordinate_Triangle` in delfem2, based on
+/// Tao Ju, Scott Schaefer, and Joe Warren. 2005.
+/// "Mean value coordinates for closed triangular meshes". ACM Trans. Graph. 24, 3, 561-566.
+/// The weights are computed from the mean vector (the integral of the unit normal over the
+/// spherical triangle) instead of the dihedral angles to reduce the cancellation.
+pub fn mean_value_weights<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3], q: &[T; 3]) -> Option<[T; 3]>
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let (zero, one) = (T::zero(), T::one());
+    let half = one / (one + one);
+    let eps = T::from(16).unwrap() * T::epsilon();
+    let v = [p0.sub(q), p1.sub(q), p2.sub(q)];
+    let dist = v.map(|v| v.norm());
+    if dist.iter().any(|d| d.is_zero()) {
+        return None; // on a vertex
+    }
+    // triangle projected on the unit sphere around `q`
+    let u: [[T; 3]; 3] = std::array::from_fn(|i| v[i].scale(one / dist[i]));
+    let mut denom = one;
+    let mut mean = [zero; 3];
+    let mut crosses = [[zero; 3]; 3];
+    for i in 0..3 {
+        let (u1, u2) = (&u[(i + 1) % 3], &u[(i + 2) % 3]);
+        let cross = u1.cross(u2);
+        let (sin, cos) = (cross.norm(), u1.dot(u2));
+        if sin <= eps && cos < zero {
+            return None; // on an edge
+        }
+        let theta_over_sin = if sin.is_zero() {
+            one
+        } else {
+            sin.atan2(cos) / sin
+        };
+        mean.add_in_place(&cross.scale(theta_over_sin * half));
+        denom = denom + cos;
+        crosses[i] = cross;
+    }
+    // the solid angle of the triangle is `2 * atan2(det, denom)`
+    let det = u[0].dot(&crosses[0]);
+    if denom > zero {
+        // Both the weights and `det` approach zero on the plane outside the triangle.
+        // Below this threshold the rounding error is larger than the weights.
+        if det.abs() <= T::epsilon().sqrt() * denom {
+            return Some([zero; 3]);
+        }
+    } else if det.abs() <= eps {
+        return None; // inside the triangle
+    }
+    Some(std::array::from_fn(|i| {
+        crosses[i].dot(&mean) / (dist[i] * det)
+    }))
+}
+
+#[test]
+fn test_mean_value_weights() {
+    use crate::vec3::Vec3;
+    let (p0, p1, p2) = ([0.1f64, 0.2, 0.3], [1.3, 0.1, 0.2], [0.4, 1.1, 0.5]);
+    let nrm = normal(&p0, &p1, &p2).normalize();
+    let at = |r0: f64, r1: f64, h: f64| {
+        position_from_barycentric_coords(&p0, &p1, &p2, &[r0, r1, 1. - r0 - r1]).add(&nrm.scale(h))
+    };
+    for (r0, r1, h) in [
+        (0.3, 0.3, -0.5),
+        (0.3, 0.3, 0.5),
+        (0.2, 0.7, -0.01),
+        (1.5, 0.3, -0.2),
+        (-0.5, 0.3, 0.1),
+    ] {
+        let q = at(r0, r1, h);
+        let w = mean_value_weights(&p0, &p1, &p2, &q).unwrap();
+        // formula in the paper using the dihedral angles
+        let u = [p0, p1, p2].map(|p| p.sub(&q).normalize());
+        let d = [p0, p1, p2].map(|p| p.sub(&q).norm());
+        let t: [f64; 3] =
+            std::array::from_fn(|i| 2. * (u[(i + 1) % 3].sub(&u[(i + 2) % 3]).norm() * 0.5).asin());
+        let hh = (t[0] + t[1] + t[2]) * 0.5;
+        let c: [f64; 3] = std::array::from_fn(|i| {
+            2. * hh.sin() * (hh - t[i]).sin() / (t[(i + 1) % 3].sin() * t[(i + 2) % 3].sin()) - 1.
+        });
+        let sign = u[0].dot(&u[1].cross(&u[2])).signum();
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            // delfem2 omits the factor 1/2
+            let w1 = 0.5 * (t[i] - c[k] * t[j] - c[j] * t[k])
+                / (d[i] * t[j].sin() * sign * (1. - c[k] * c[k]).sqrt());
+            assert!((w[i] - w1).abs() < 1.0e-8 * (1. + w1.abs()), "{w:?} {w1}");
+        }
+        assert_eq!(h < 0., w.iter().sum::<f64>() > 0.);
+    }
+    // on the triangle
+    assert!(mean_value_weights(&p0, &p1, &p2, &p1).is_none());
+    assert!(mean_value_weights(&p0, &p1, &p2, &at(0.3, 0.7, 0.)).is_none());
+    assert!(mean_value_weights(&p0, &p1, &p2, &at(0.2, 0.3, 0.)).is_none());
+    // on the plane outside the triangle
+    for (r0, r1) in [(1.5, 0.3), (-0.2, 0.6), (2.0, -1.0)] {
+        let w = mean_value_weights(&p0, &p1, &p2, &at(r0, r1, 0.)).unwrap();
+        assert_eq!(w, [0.; 3]);
+    }
+    // near the triangle, the ratio of the weights approaches the barycentric coordinates
+    let w = mean_value_weights(&p0, &p1, &p2, &at(0.2, 0.3, -1.0e-9)).unwrap();
+    let sum: f64 = w.iter().sum();
+    assert!((w[0] / sum - 0.2).abs() < 1.0e-6);
+    assert!((w[1] / sum - 0.3).abs() < 1.0e-6);
+}
+
 /// Circumcenter of a triangle in 3D (the center of the circle through the three
 /// vertices, lying on the plane of the triangle).
 pub fn circumcenter<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3]) -> [T; 3]
