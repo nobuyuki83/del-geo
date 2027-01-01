@@ -41,6 +41,7 @@ pub mod eqn_poisson;
 pub mod eqn_solidhyper;
 pub mod eqn_solidlinear;
 pub mod eqn_stokes;
+mod expansion;
 pub mod framehinge3;
 pub mod hemisphere;
 pub mod hex;

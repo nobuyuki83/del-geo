@@ -1,5 +1,7 @@
 //! methods for 3D tetrahedron
 
+use crate::expansion::Expansion;
+
 pub const EDGE2NODE: [[usize; 2]; 6] = [
     [0, 1], // edge 0
     [0, 2], // edge 1
@@ -25,6 +27,186 @@ where
     let a2 =
         (v2[2] - v1[2]) * ((v3[0] - v1[0]) * (v4[1] - v1[1]) - (v4[0] - v1[0]) * (v3[1] - v1[1]));
     (a0 + a1 + a2) * one_6th
+}
+
+/// Badness of the shape of a tetrahedron: the length of the longest edge divided by the radius of the
+/// inscribed sphere
+///
+/// This is `2 * sqrt(6) = 4.899` for a regular tetrahedron, which is the minimum, and larger for a
+/// flat or an elongated one. This is infinity if the volume is not positive.
+///
+/// This is a port of `Criterion_PLJ` in delfem2.
+pub fn longest_edge_over_inradius<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3], p3: &[T; 3]) -> T
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let vol = volume(p0, p1, p2, p3);
+    if vol <= T::zero() {
+        return T::infinity();
+    }
+    let area = crate::tri3::area(p1, p2, p3)
+        + crate::tri3::area(p0, p2, p3)
+        + crate::tri3::area(p0, p1, p3)
+        + crate::tri3::area(p0, p1, p2);
+    let node2xyz = [p0, p1, p2, p3];
+    let len = EDGE2NODE
+        .iter()
+        .map(|e| node2xyz[e[0]].sub(node2xyz[e[1]]).norm())
+        .fold(T::zero(), T::max);
+    area * len / (T::from(3).unwrap() * vol)
+}
+
+#[test]
+fn test_longest_edge_over_inradius() {
+    let p = [
+        [1., 1., 1.],
+        [-1., 1., -1.],
+        [1., -1., -1.],
+        [-1., -1., 1f64],
+    ];
+    let val = longest_edge_over_inradius(&p[0], &p[1], &p[2], &p[3]);
+    assert!((val - 2. * 6f64.sqrt()).abs() < 1.0e-10);
+    assert!(longest_edge_over_inradius(&p[1], &p[0], &p[2], &p[3]).is_infinite());
+    // the radius of the inscribed sphere is `1 / (3 + sqrt(3))`
+    let p = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1f64]];
+    let val = longest_edge_over_inradius(&p[0], &p[1], &p[2], &p[3]);
+    assert!((val - 2f64.sqrt() * (3. + 3f64.sqrt())).abs() < 1.0e-10);
+}
+
+/// Exact sign of the volume of a tetrahedron
+///
+/// Returns `1` if [`volume`] is positive, `-1` if it is negative, and `0` if the four points are
+/// exactly on a plane. The sign is not affected by the rounding error.
+///
+/// The exact arithmetic is used only if the sign is not clear from the error bound in Shewchuk,
+/// "Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates", 1997.
+pub fn orientation<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3], p3: &[T; 3]) -> i32
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let (a, b, c) = (p1.sub(p0), p2.sub(p0), p3.sub(p0));
+    let (bxcy, cxby) = (b[0] * c[1], c[0] * b[1]);
+    let (cxay, axcy) = (c[0] * a[1], a[0] * c[1]);
+    let (axby, bxay) = (a[0] * b[1], b[0] * a[1]);
+    let det = a[2] * (bxcy - cxby) + b[2] * (cxay - axcy) + c[2] * (axby - bxay);
+    let permanent = (bxcy.abs() + cxby.abs()) * a[2].abs()
+        + (cxay.abs() + axcy.abs()) * b[2].abs()
+        + (axby.abs() + bxay.abs()) * c[2].abs();
+    if det.abs() > permanent * T::from(4).unwrap() * T::epsilon() {
+        return if det > T::zero() { 1 } else { -1 };
+    }
+    let [a, b, c] = [p1, p2, p3].map(|p| exact_sub(p, p0));
+    let ab = exact_det2(&a, &b);
+    let bc = exact_det2(&b, &c);
+    let ca = exact_det2(&c, &a);
+    let det = a[2].mul(&bc).add(&b[2].mul(&ca)).add(&c[2].mul(&ab));
+    det.sign()
+}
+
+/// Exact side of a point with respect to the circumsphere of a tetrahedron
+///
+/// Returns `1` if `q` is inside the sphere, `-1` if it is outside, and `0` if it is exactly on the
+/// sphere. The volume of the tetrahedron must be positive; the sign is opposite if it is negative.
+///
+/// The exact arithmetic is used in the same way as [`orientation`].
+pub fn insphere<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3], p3: &[T; 3], q: &[T; 3]) -> i32
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let [a, b, c, d] = [p0, p1, p2, p3].map(|p| p.sub(q));
+    // determinant of the xy coordinates, and the sum of the magnitudes of its terms
+    let det2 = |u: &[T; 3], v: &[T; 3]| {
+        let (s, t) = (u[0] * v[1], v[0] * u[1]);
+        (s - t, s.abs() + t.abs())
+    };
+    let (ab, bc, cd) = (det2(&a, &b), det2(&b, &c), det2(&c, &d));
+    let (da, ac, bd) = (det2(&d, &a), det2(&a, &c), det2(&b, &d));
+    let lift = [a, b, c, d].map(|p| p.dot(&p));
+    let abc = a[2] * bc.0 - b[2] * ac.0 + c[2] * ab.0;
+    let bcd = b[2] * cd.0 - c[2] * bd.0 + d[2] * bc.0;
+    let cda = c[2] * da.0 + d[2] * ac.0 + a[2] * cd.0;
+    let dab = d[2] * ab.0 + a[2] * bd.0 + b[2] * da.0;
+    let det = (lift[2] * dab - lift[3] * abc) + (lift[0] * bcd - lift[1] * cda);
+    let [az, bz, cz, dz] = [a, b, c, d].map(|p| p[2].abs());
+    let permanent = (cd.1 * bz + bd.1 * cz + bc.1 * dz) * lift[0]
+        + (da.1 * cz + ac.1 * dz + cd.1 * az) * lift[1]
+        + (ab.1 * dz + bd.1 * az + da.1 * bz) * lift[2]
+        + (bc.1 * az + ac.1 * bz + ab.1 * cz) * lift[3];
+    if det.abs() > permanent * T::from(10).unwrap() * T::epsilon() {
+        return if det > T::zero() { 1 } else { -1 };
+    }
+    let [a, b, c, d] = [p0, p1, p2, p3].map(|p| exact_sub(p, q));
+    let (ab, bc, cd) = (exact_det2(&a, &b), exact_det2(&b, &c), exact_det2(&c, &d));
+    let (da, ac, bd) = (exact_det2(&d, &a), exact_det2(&a, &c), exact_det2(&b, &d));
+    let abc = a[2].mul(&bc).sub(&b[2].mul(&ac)).add(&c[2].mul(&ab));
+    let bcd = b[2].mul(&cd).sub(&c[2].mul(&bd)).add(&d[2].mul(&bc));
+    let cda = c[2].mul(&da).add(&d[2].mul(&ac)).add(&a[2].mul(&cd));
+    let dab = d[2].mul(&ab).add(&a[2].mul(&bd)).add(&b[2].mul(&da));
+    let [la, lb, lc, ld] = [a, b, c, d].map(|[x, y, z]| x.mul(&x).add(&y.mul(&y)).add(&z.mul(&z)));
+    let det0 = lc.mul(&dab).sub(&ld.mul(&abc));
+    let det1 = la.mul(&bcd).sub(&lb.mul(&cda));
+    det0.add(&det1).sign()
+}
+
+fn exact_sub<T: num_traits::Float>(p: &[T; 3], q: &[T; 3]) -> [Expansion<T>; 3] {
+    std::array::from_fn(|i| Expansion::from_diff(p[i], q[i]))
+}
+
+/// determinant of the xy coordinates
+fn exact_det2<T: num_traits::Float>(u: &[Expansion<T>; 3], v: &[Expansion<T>; 3]) -> Expansion<T> {
+    u[0].mul(&v[1]).sub(&v[0].mul(&u[1]))
+}
+
+#[test]
+fn test_orientation_insphere() {
+    use crate::vec3::Vec3;
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+    for _ in 0..1000 {
+        // four points on a sphere
+        let center: [f64; 3] = std::array::from_fn(|_| rng.random::<f64>() * 2. - 1.);
+        let rad = 0.1 + rng.random::<f64>();
+        let mut on_sphere = |scale: f64| {
+            let dir: [f64; 3] = std::array::from_fn(|_| rng.random::<f64>() * 2. - 1.);
+            center.add(&dir.scale(scale * rad / dir.norm()))
+        };
+        let mut p: [[f64; 3]; 4] = std::array::from_fn(|_| on_sphere(1.));
+        let vol = volume(&p[0], &p[1], &p[2], &p[3]);
+        if vol.abs() < 1.0e-4 * rad.powi(3) {
+            continue;
+        }
+        assert_eq!(orientation(&p[0], &p[1], &p[2], &p[3]), vol.signum() as i32);
+        if vol < 0. {
+            p.swap(0, 1);
+        }
+        let [p0, p1, p2, p3] = &p;
+        assert_eq!(insphere(p0, p1, p2, p3, &on_sphere(0.999)), 1);
+        assert_eq!(insphere(p0, p1, p2, p3, &on_sphere(1.001)), -1);
+        assert_eq!(insphere(p1, p0, p2, p3, &on_sphere(0.999)), -1);
+        assert_eq!(insphere(p0, p1, p2, p3, p0), 0);
+    }
+    // points on the corners of a cube are on a sphere, and the smallest change is detected
+    let tet = [
+        [0.1, 0.1, 0.1],
+        [0.7, 0.1, 0.1],
+        [0.1, 0.7, 0.1],
+        [0.1, 0.1, 0.7f64],
+    ];
+    let [p0, p1, p2, p3] = &tet;
+    let (lo, hi) = (0.7f64.next_down(), 0.7f64.next_up());
+    assert_eq!(insphere(p0, p1, p2, p3, &[0.7, 0.7, 0.7]), 0);
+    assert_eq!(insphere(p0, p1, p2, p3, &[0.7, 0.7, lo]), 1);
+    assert_eq!(insphere(p0, p1, p2, p3, &[0.7, 0.7, hi]), -1);
+    // points on a plane
+    let tri = [[0.1, 0.1, 0.1], [0.7, 0.3, 0.3], [0.3, 0.7, 0.7f64]];
+    let [p0, p1, p2] = &tri;
+    let side = orientation(p0, p1, p2, &[0.9, 0.7, hi]);
+    assert_eq!(orientation(p0, p1, p2, &[0.9, 0.7, 0.7]), 0);
+    assert_eq!(orientation(p0, p1, p2, &[0.9, 0.7, lo]), -side);
+    assert_eq!(side, 1);
 }
 
 /// Ω(r1,r2,r3): 原点から見た三角形(r1,r2,r3)の有向立体角
@@ -1952,5 +2134,38 @@ fn test_wdwddw_corotated_wrt_node() {
             assert!((w1 - expected).abs() < 1.0e-10 * (1. + w1));
             assert!(energy(&f1) < w1 + 1.0e-10);
         }
+    }
+}
+
+/// Center of the circumsphere of a tetrahedron
+///
+/// The result is not finite, or is very far, if the four points are almost on a plane.
+pub fn circumcenter<T>(p0: &[T; 3], p1: &[T; 3], p2: &[T; 3], p3: &[T; 3]) -> [T; 3]
+where
+    T: num_traits::Float,
+{
+    use crate::vec3::Vec3;
+    let (a, b, c) = (p1.sub(p0), p2.sub(p0), p3.sub(p0));
+    let (bc, ca, ab) = (b.cross(&c), c.cross(&a), a.cross(&b));
+    let two = T::one() + T::one();
+    let inverse = T::one() / (two * a.dot(&bc));
+    let (la, lb, lc) = (a.squared_norm(), b.squared_norm(), c.squared_norm());
+    std::array::from_fn(|i| p0[i] + (la * bc[i] + lb * ca[i] + lc * ab[i]) * inverse)
+}
+
+#[test]
+fn test_circumcenter() {
+    use crate::vec3::Vec3;
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0);
+    for _ in 0..1000 {
+        let p: [[f64; 3]; 4] =
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.random::<f64>()));
+        if volume(&p[0], &p[1], &p[2], &p[3]).abs() < 1.0e-3 {
+            continue;
+        }
+        let center = circumcenter(&p[0], &p[1], &p[2], &p[3]);
+        let radii = p.map(|p| p.sub(&center).norm());
+        assert!(radii.iter().all(|r| (r / radii[0] - 1.).abs() < 1.0e-8));
     }
 }
