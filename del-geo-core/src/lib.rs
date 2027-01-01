@@ -67,6 +67,7 @@ pub mod quad2;
 pub mod quad3;
 pub mod quadrature_line;
 pub mod quadrature_tri;
+pub mod quadric3;
 pub mod quaternion;
 pub mod sphere;
 pub mod spherical_harmonics;
