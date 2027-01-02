@@ -1733,6 +1733,42 @@ mod tests_navierstokes {
 // -------------------------------------------
 // St.Venant-Kirchhoff material
 
+/// elastic energy of the St.Venant-Kirchhoff material and its gradient
+///
+/// This is the same as the energy and the gradient of [`wdwddw_stvk`], but faster.
+///
+/// # return
+/// `(w, dw)`, or `None` if the undeformed tetrahedron is degenerate
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+pub fn wdw_stvk<T>(
+    p_ini: &[[T; 3]; 4],
+    p_def: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+) -> Option<(T, [[T; 3]; 4])>
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::{mult_mat_col_major, mult_vec, transpose};
+    use crate::vec3::Vec3;
+    let (zero, one) = (T::zero(), T::one());
+    let two = one + one;
+    let half = one / two;
+    let vol = volume(&p_ini[0], &p_ini[1], &p_ini[2], &p_ini[3]);
+    let dndx = dndx(p_ini)?;
+    let f = deformation_gradient(&dndx, p_def);
+    let c = mult_mat_col_major(&transpose(&f), &f);
+    let id = |ij: usize| if ij.is_multiple_of(4) { one } else { zero };
+    let e: [T; 9] = std::array::from_fn(|ij| (c[ij] - id(ij)) * half);
+    let tr = e[0] + e[4] + e[8];
+    // 2nd Piola-Kirchhoff stress
+    let s: [T; 9] = std::array::from_fn(|ij| lambda * tr * id(ij) + two * myu * e[ij]);
+    let ee = e.iter().fold(zero, |sum, &v| sum + v * v);
+    let w = vol * (half * lambda * tr * tr + myu * ee);
+    let dw = dndx.map(|g| mult_vec(&f, &mult_vec(&s, &g)).scale(vol));
+    Some((w, dw))
+}
+
 /// elastic energy of the St.Venant-Kirchhoff material and its 1st and 2nd derivatives
 ///
 /// The energy is `volume * (0.5 * lambda * tr(E)^2 + myu * tr(E^2))` where `E` is the
@@ -1847,7 +1883,8 @@ fn test_wdwddw_stvk() {
             let noise: [f64; 3] = std::array::from_fn(|_| rng.random_range(-0.1..0.1));
             p.scale(scale).add(&noise)
         });
-        let (_, dw, ddw) = eval(&p_def, false);
+        let (w, dw, ddw) = eval(&p_def, false);
+        assert_eq!(wdw_stvk(&p_ini, &p_def, lambda, myu), Some((w, dw)));
         for (j_node, j_dim) in itertools::iproduct!(0..4, 0..3) {
             let (mut pp, mut pm) = (p_def, p_def);
             pp[j_node][j_dim] += eps;
@@ -1883,6 +1920,46 @@ fn test_wdwddw_stvk() {
 
 // -------------------------------------------
 // compressible Neo-Hookean material
+
+/// elastic energy of the compressible Neo-Hookean material and its gradient
+///
+/// This is the same as the energy and the gradient of [`wdwddw_neohookean`], but faster because the
+/// singular value decomposition is not necessary.
+///
+/// # return
+/// `(w, dw)`, or `None` if the undeformed tetrahedron is degenerate or the deformed one is
+/// degenerate or inverted
+/// * `dw[i_node][i_dim]` - gradient w.r.t. `p_def`
+pub fn wdw_neohookean<T>(
+    p_ini: &[[T; 3]; 4],
+    p_def: &[[T; 3]; 4],
+    lambda: T,
+    myu: T,
+) -> Option<(T, [[T; 3]; 4])>
+where
+    T: num_traits::Float,
+{
+    use crate::mat3_col_major::{determinant, mult_vec, transpose, try_inverse};
+    use crate::vec3::Vec3;
+    let (zero, one) = (T::zero(), T::one());
+    let half = one / (one + one);
+    let vol = volume(&p_ini[0], &p_ini[1], &p_ini[2], &p_ini[3]);
+    let dndx = dndx(p_ini)?;
+    let f = deformation_gradient(&dndx, p_def);
+    let det = determinant(&f);
+    if det.is_nan() || det <= zero {
+        return None;
+    }
+    let ln = det.ln();
+    let c = myu - lambda * ln;
+    let ff = f.iter().fold(zero, |sum, &v| sum + v * v);
+    let w = vol * (half * myu * (ff - one - one - one) - myu * ln + half * lambda * ln * ln);
+    // 1st Piola-Kirchhoff stress
+    let f_inv_t = transpose(&try_inverse(&f)?);
+    let p: [T; 9] = std::array::from_fn(|i| myu * f[i] - c * f_inv_t[i]);
+    let dw = dndx.map(|g| mult_vec(&p, &g).scale(vol));
+    Some((w, dw))
+}
 
 /// elastic energy of the compressible Neo-Hookean material and its 1st and 2nd derivatives
 ///
@@ -2017,6 +2094,10 @@ fn test_wdwddw_neohookean() {
     // flat and inverted
     assert!(eval(&p_ini.map(|p| [p[0], p[1], 0.]), true).is_none());
     assert!(eval(&p_ini.map(|p| [p[0], p[1], -p[2]]), true).is_none());
+    for z in [0., -1.] {
+        let p_def = p_ini.map(|p| [p[0], p[1], z * p[2]]);
+        assert!(wdw_neohookean(&p_ini, &p_def, lambda, myu).is_none());
+    }
     let mut num_indefinite = 0;
     for i_itr in 0..60 {
         let scale = [0.6, 1., 1.6][i_itr % 3];
@@ -2024,7 +2105,8 @@ fn test_wdwddw_neohookean() {
             let noise: [f64; 3] = std::array::from_fn(|_| rng.random_range(-0.1..0.1));
             p.scale(scale).add(&noise)
         });
-        let (_, dw, ddw) = eval(&p_def, false).unwrap();
+        let (w, dw, ddw) = eval(&p_def, false).unwrap();
+        assert_eq!(wdw_neohookean(&p_ini, &p_def, lambda, myu), Some((w, dw)));
         for (j_node, j_dim) in itertools::iproduct!(0..4, 0..3) {
             let (mut pp, mut pm) = (p_def, p_def);
             pp[j_node][j_dim] += eps;
